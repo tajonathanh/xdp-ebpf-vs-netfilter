@@ -13,7 +13,7 @@ from pathlib import Path
 # See test/firewall_v1.py for the rationale: keep this constant in sync
 # across all test modules so a future XDP/eBPF stack can report
 # "stack": "xdp_ebpf" against the same result schema.
-STACK = "netfilter_tc"
+STACK = "user_space"
 
 # Number of simulated simultaneous clients in combined mode. >1 launches
 # the traffic plan concurrently (N independent client "sessions" running
