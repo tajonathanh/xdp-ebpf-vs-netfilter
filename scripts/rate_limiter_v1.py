@@ -1,0 +1,346 @@
+import csv
+import json
+import os
+import re
+import subprocess
+import shutil
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+# See firewall_v1.py for the rationale.
+STACK = "netfilter_tc"
+
+SERVER_IP = os.environ.get("SERVER_IP", "10.0.0.2")
+IPERF_PORT = int(os.environ.get("IPERF_PORT", "5201"))
+# Number of independent, simultaneous iperf3 client processes launched
+# against the same server:port. This is deliberately separate from
+# iperf3's own "-P" parallel-streams flag: "-P" opens multiple TCP streams
+# within a SINGLE client process/test, whereas this launches genuinely
+# independent client processes, closer to "N real users sharing the same
+# limited link at once". Requires the remote `iperf3 -s` to be started
+# WITHOUT the `-1`/`--one-off` flag so it can accept concurrent clients
+# (see parameters.md).
+CONCURRENT_USERS = int(os.environ.get("CONCURRENT_USERS", "1"))
+TRAFFIC_PROFILE = os.environ.get("TRAFFIC_PROFILE", "simple").strip().lower()
+REPEATS = int(os.environ.get("REPEATS", "3"))
+DEFAULT_INTERFACE = os.environ.get("INTERFACE", "enp0s8")
+RESULTS_FILE = Path(__file__).resolve().with_name("results") / f"rate_limiter_v1_{TRAFFIC_PROFILE}.json"
+CSV_FILE = RESULTS_FILE.with_suffix('.csv')
+RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+
+
+def _read_proc_stat():
+    """See firewall_v1.py's _read_proc_stat for details."""
+    ctxt = 0
+    cpu_fields = []
+    with open("/proc/stat") as f:
+        for line in f:
+            if line.startswith("cpu "):
+                cpu_fields = [int(x) for x in line.split()[1:]]
+            elif line.startswith("ctxt"):
+                ctxt = int(line.split()[1])
+    keys = ["user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal", "guest", "guest_nice"]
+    stat = dict(zip(keys, cpu_fields))
+    stat["ctxt"] = ctxt
+    return stat
+
+
+def _cpu_deltas(before: dict, after: dict) -> dict:
+    total_delta = sum(v for k, v in after.items() if k != "ctxt") - sum(v for k, v in before.items() if k != "ctxt")
+    if total_delta <= 0:
+        return {"softirq_pct": None, "irq_pct": None, "context_switches": after["ctxt"] - before["ctxt"]}
+    return {
+        "softirq_pct": (after["softirq"] - before["softirq"]) / total_delta * 100,
+        "irq_pct": (after["irq"] - before["irq"]) / total_delta * 100,
+        "context_switches": after["ctxt"] - before["ctxt"],
+    }
+
+
+def _run_pps_probe(server_ip: str, port: int, duration: int = 3, packet_len: int = 64):
+    """Small-packet UDP burst to measure achieved packets/second under the
+    current tc rate limit. Throughput tests (iperf3 TCP, larger segments)
+    rarely stress the RX path enough to reveal a netfilter/tc vs XDP/eBPF
+    gap; a high-pps small-packet flow is the scenario where that gap
+    actually shows up, so this is tracked as a distinct metric from
+    before/after_limit_mbps rather than folded into it.
+    """
+    if not shutil.which("iperf3"):
+        return {"packets": None, "pps": None, "error": "iperf3_not_available"}
+    proc = subprocess.run(
+        ["iperf3", "-c", server_ip, "-p", str(port), "-u", "-b", "0", "-l", str(packet_len), "-t", str(duration), "-J"],
+        capture_output=True, text=True,
+    )
+    try:
+        data = json.loads(proc.stdout)
+        summary = data.get("end", {}).get("sum") or {}
+        packets = summary.get("packets")
+        seconds = summary.get("seconds")
+        lost_packets = summary.get("lost_packets")
+        return {
+            "packets": packets,
+            "seconds": seconds,
+            "pps": (packets / seconds) if packets and seconds else None,
+            "lost_packets": lost_packets,
+        }
+    except (json.JSONDecodeError, AttributeError):
+        return {"packets": None, "pps": None, "error": "parse_failed"}
+
+
+def _run_concurrent_clients(server_ip: str, port: int, duration: int, n_clients: int):
+    """Launch n_clients independent iperf3 client processes at the same
+    time against the same rate-limited link, to see how bandwidth is
+    actually shared between simultaneous real users -- a single client
+    with "-P streams" cannot show this, since all its streams originate
+    from one process/socket set.
+    """
+    if n_clients <= 1:
+        return None
+
+    def _one_client():
+        proc = subprocess.run(
+            ["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-J"],
+            capture_output=True, text=True,
+        )
+        return _parse_iperf_json(proc.stdout)
+
+    per_client_mbps = []
+    with ThreadPoolExecutor(max_workers=n_clients) as executor:
+        futures = [executor.submit(_one_client) for _ in range(n_clients)]
+        for future in as_completed(futures):
+            result = future.result()
+            if result and result.get("mbps") is not None:
+                per_client_mbps.append(result["mbps"])
+
+    return {
+        "n_clients": n_clients,
+        "per_client_mbps": per_client_mbps,
+        "aggregate_mbps": sum(per_client_mbps) if per_client_mbps else None,
+        "avg_per_client_mbps": (sum(per_client_mbps) / len(per_client_mbps)) if per_client_mbps else None,
+    }
+
+
+def _run(cmd, critical=True, timeout=15, **kwargs):
+    """See firewall_v1.py's _run for the rationale."""
+    kwargs.setdefault("capture_output", True)
+    kwargs.setdefault("text", True)
+    try:
+        result = subprocess.run(cmd, timeout=timeout, **kwargs)
+    except subprocess.TimeoutExpired:
+        print(f"[rate_limiter_v1] ATTENTION : commande expirée après {timeout}s : {' '.join(cmd)}")
+        if critical:
+            raise
+        return None
+    if result.returncode != 0:
+        msg = f"[rate_limiter_v1] {'ERREUR' if critical else 'Avertissement'} : {' '.join(cmd)} -> code {result.returncode}"
+        if result.stderr:
+            msg += f" ({result.stderr.strip()[:200]})"
+        print(msg)
+        if critical:
+            result.check_returncode()
+    return result
+
+
+def _check_sudo():
+    r = subprocess.run(["sudo", "-n", "true"], capture_output=True)
+    if r.returncode != 0:
+        print("[rate_limiter_v1] ERREUR : sudo sans mot de passe n'est pas configuré pour cet utilisateur. "
+              "Configurez /etc/sudoers (NOPASSWD) avant de lancer ce test.")
+        raise SystemExit(1)
+
+
+def _capture_environment() -> dict:
+    def _first_line(cmd):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            return (r.stdout or r.stderr).strip().splitlines()[0] if (r.stdout or r.stderr) else None
+        except (subprocess.TimeoutExpired, FileNotFoundError, IndexError):
+            return None
+
+    return {
+        "kernel": _first_line(["uname", "-a"]),
+        "tc_version": _first_line(["tc", "-V"]),
+        "iperf3_version": _first_line(["iperf3", "--version"]),
+    }
+
+
+def clean_previous_results():
+    for path in (RESULTS_FILE, CSV_FILE):
+        if path.exists():
+            path.unlink()
+    print("[rate_limiter_v1] Anciennes données supprimées")
+
+
+def get_interface():
+    if len(sys.argv) > 1:
+        return sys.argv[1]
+    return os.environ.get("INTERFACE", DEFAULT_INTERFACE)
+
+
+def get_profile_settings(profile: str) -> dict:
+    return {
+        "simple": {"rate": "8mbit", "burst": "32k", "duration": 4, "streams": 1},
+        "saturated": {"rate": "2mbit", "burst": "16k", "duration": 8, "streams": 3},
+        "malicious": {"rate": "1mbit", "burst": "8k", "duration": 6, "streams": 2},
+    }.get(profile, {"rate": "8mbit", "burst": "32k", "duration": 4, "streams": 1})
+
+
+def setup(iface):
+    profile_settings = get_profile_settings(TRAFFIC_PROFILE)
+    # Non-critical: deleting a qdisc that doesn't exist yet is expected on
+    # a fresh run and must not stop the script.
+    _run(["sudo", "tc", "qdisc", "del", "dev", iface, "root"], critical=False)
+    _run(["sudo", "tc", "qdisc", "add", "dev", iface, "root", "handle", "1:", "htb", "default", "30"])
+    _run([
+        "sudo", "tc", "class", "add", "dev", iface, "parent", "1:", "classid", "1:1", "htb",
+        "rate", profile_settings["rate"], "ceil", profile_settings["rate"], "burst", profile_settings["burst"], "cburst", profile_settings["burst"]
+    ])
+    _run([
+        "sudo", "tc", "filter", "add", "dev", iface, "protocol", "ip", "parent", "1:0", "prio", "1", "u32",
+        "match", "ip", "dport", str(IPERF_PORT), "0xffff", "flowid", "1:1"
+    ])
+    print(f"[rate_limiter_v1] Limitation {profile_settings['rate']} appliquée sur {iface} port {IPERF_PORT}")
+
+
+def _parse_iperf_json(output: str):
+    try:
+        data = json.loads(output)
+        bits_per_second = data["end"]["sum_received"]["bits_per_second"] if "end" in data and "sum_received" in data["end"] else None
+        retransmits = data["end"]["sum_sent"]["retransmits"] if "end" in data and "sum_sent" in data["end"] and "retransmits" in data["end"]["sum_sent"] else None
+        lost_packets = data["end"]["sum_received"].get("lost_packets") if "end" in data and "sum_received" in data["end"] else None
+        return {
+            "bits_per_second": bits_per_second,
+            "mbps": bits_per_second / 1_000_000 if bits_per_second else None,
+            "retransmits": retransmits,
+            "lost_packets": lost_packets,
+            "json": data,
+        }
+    except (json.JSONDecodeError, KeyError, TypeError):
+        return None
+
+
+def test(iface):
+    profile_settings = get_profile_settings(TRAFFIC_PROFILE)
+    duration = profile_settings["duration"]
+    streams = profile_settings["streams"]
+
+    before_list = []
+    after_list = []
+    qdisc_states = []
+    before_details = []
+    after_details = []
+    for i in range(REPEATS):
+        print(f"\n--- Débit sans limite (run {i+1}/{REPEATS}) ---")
+        try:
+            before = subprocess.run(["iperf3", "-c", SERVER_IP, "-p", str(IPERF_PORT), "-t", str(duration), "-P", str(streams), "-J"], capture_output=True, text=True, timeout=duration + 15)
+        except subprocess.TimeoutExpired:
+            print(f"[rate_limiter_v1] ATTENTION : iperf3 (sans limite) a expiré")
+            before = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="timeout")
+        if before.stdout:
+            print(before.stdout)
+        if before.stderr:
+            print(before.stderr)
+        before_json = _parse_iperf_json(before.stdout)
+        if before_json and before_json["mbps"] is not None:
+            before_list.append(before_json["mbps"])
+            before_details.append(before_json)
+
+        try:
+            q = subprocess.run(["tc", "qdisc", "show", "dev", iface], capture_output=True, text=True, timeout=10)
+            qdisc_states.append(q.stdout.strip())
+        except (subprocess.TimeoutExpired, Exception):
+            qdisc_states.append("")
+
+        print(f"\n--- Débit avec limite {profile_settings['rate']} (run {i+1}/{REPEATS}) ---")
+        setup(iface)
+        try:
+            after = subprocess.run(["iperf3", "-c", SERVER_IP, "-p", str(IPERF_PORT), "-t", str(duration), "-P", str(streams), "-J"], capture_output=True, text=True, timeout=duration + 15)
+        except subprocess.TimeoutExpired:
+            print(f"[rate_limiter_v1] ATTENTION : iperf3 (avec limite) a expiré")
+            after = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="timeout")
+        if after.stdout:
+            print(after.stdout)
+        if after.stderr:
+            print(after.stderr)
+        after_json = _parse_iperf_json(after.stdout)
+        if after_json and after_json["mbps"] is not None:
+            after_list.append(after_json["mbps"])
+            after_details.append(after_json)
+
+    print("\n--- Sondage pps (UDP, petits paquets, sous limite) ---")
+    pps_probe = _run_pps_probe(SERVER_IP, IPERF_PORT, duration=3)
+
+    print(f"\n--- Débit avec {CONCURRENT_USERS} client(s) simultané(s) sous la limite {profile_settings['rate']} ---")
+    concurrent_clients = _run_concurrent_clients(SERVER_IP, IPERF_PORT, profile_settings["duration"], CONCURRENT_USERS)
+
+    before_bitrate = sum(before_list) / len(before_list) if before_list else None
+    after_bitrate = sum(after_list) / len(after_list) if after_list else None
+    results = {
+        "stack": STACK,
+        "target": SERVER_IP,
+        "traffic_profile": TRAFFIC_PROFILE,
+        "repeats": REPEATS,
+        "interface": iface,
+        "rate_limit": profile_settings["rate"],
+        "burst": profile_settings["burst"],
+        "concurrent_users": CONCURRENT_USERS,
+        "before_limit_mbps": before_bitrate,
+        "after_limit_mbps": after_bitrate,
+        "reduction_mbps": (before_bitrate - after_bitrate) if before_bitrate is not None and after_bitrate is not None else None,
+        "tc_qdisc": "\n---\n".join(qdisc_states),
+        "before_details": before_details,
+        "after_details": after_details,
+        "pps_probe": pps_probe,
+        "concurrent_clients": concurrent_clients,
+    }
+    print("\n--- Résultats rate limiter ---")
+    print(json.dumps(results, indent=2))
+    return results
+
+
+def cleanup(iface):
+    _run(["sudo", "tc", "qdisc", "del", "dev", iface, "root"], critical=False)
+    print(f"[rate_limiter_v1] Nettoyage OK sur {iface}")
+
+
+if __name__ == "__main__":
+    _check_sudo()
+    clean_previous_results()
+    environment = _capture_environment()
+    iface = get_interface()
+    cpu_before = _read_proc_stat()
+    try:
+        results = test(iface)
+    finally:
+        cpu_after = _read_proc_stat()
+        cleanup(iface)
+    results["cpu"] = _cpu_deltas(cpu_before, cpu_after)
+    results["environment"] = environment
+    RESULTS_FILE.write_text(json.dumps(results, indent=2), encoding="utf-8")
+    print(f"[rate_limiter_v1] Résultats sauvegardés dans {RESULTS_FILE}")
+
+    csv_row = {
+        "stack": results["stack"],
+        "module": "rate_limiter_v1",
+        "target": results["target"],
+        "traffic_profile": results["traffic_profile"],
+        "repeats": results["repeats"],
+        "concurrent_users": results["concurrent_users"],
+        "interface": results["interface"],
+        "rate_limit": results["rate_limit"],
+        "before_limit_mbps": results["before_limit_mbps"],
+        "after_limit_mbps": results["after_limit_mbps"],
+        "reduction_mbps": results["reduction_mbps"],
+        "pps_probe_pps": results["pps_probe"].get("pps"),
+        "concurrent_aggregate_mbps": (results["concurrent_clients"] or {}).get("aggregate_mbps"),
+        "cpu_softirq_pct": results["cpu"].get("softirq_pct"),
+        "cpu_context_switches": results["cpu"].get("context_switches"),
+        "kernel": environment.get("kernel"),
+    }
+    file_exists = CSV_FILE.exists()
+    with CSV_FILE.open("a", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(csv_row.keys()))
+        if not file_exists:
+            writer.writeheader()
+        writer.writerow(csv_row)
+    print(f"[rate_limiter_v1] CSV mis à jour : {CSV_FILE}")
