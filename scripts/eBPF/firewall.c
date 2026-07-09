@@ -1,5 +1,4 @@
 #include <linux/bpf.h>
-
 #include <bpf/bpf_helpers.h>
 
 #include <linux/if_ether.h>
@@ -10,38 +9,44 @@
 
 char LICENSE[] SEC("license") = "GPL";
 
+/* ==========================================================
+ *  Blacklist IPv4
+ *  key   : IPv4 (network byte order)
+ *  value : 1
+ * * ========================================================== */
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 1024);
+
+    __type(key, __u32);
+    __type(value, __u8);
+
+} blacklist SEC(".maps");
+
 
 SEC("xdp")
 int firewall(struct xdp_md *ctx)
 {
-    /* Début et fin du paquet */
     void *data_end = (void *)(long)ctx->data_end;
     void *data     = (void *)(long)ctx->data;
 
-    /* ===========================
-       Ethernet
-       =========================== */
+    /* ---------------- Ethernet ---------------- */
 
     struct ethhdr *eth = data;
 
     if ((void *)(eth + 1) > data_end)
         return XDP_PASS;
 
-    /* On ne traite que IPv4 */
-
     if (eth->h_proto != __constant_htons(ETH_P_IP))
         return XDP_PASS;
 
-    /* ===========================
-       IPv4
-       =========================== */
+    /* ---------------- IPv4 ---------------- */
 
     struct iphdr *ip = (void *)(eth + 1);
 
     if ((void *)(ip + 1) > data_end)
         return XDP_PASS;
-
-    /* Longueur réelle de l'en-tête IP */
 
     int ip_header_len = ip->ihl * 4;
 
@@ -51,9 +56,16 @@ int firewall(struct xdp_md *ctx)
     if ((void *)ip + ip_header_len > data_end)
         return XDP_PASS;
 
-    /* ===========================
-       TCP
-       =========================== */
+    /* ---------------- Blacklist ---------------- */
+
+    __u32 src_ip = ip->saddr;
+
+    __u8 *blocked = bpf_map_lookup_elem(&blacklist, &src_ip);
+
+    if (blocked)
+        return XDP_DROP;
+
+    /* ---------------- TCP ---------------- */
 
     if (ip->protocol == IPPROTO_TCP)
     {
@@ -64,14 +76,11 @@ int firewall(struct xdp_md *ctx)
             return XDP_PASS;
 
         /*
-            Les futures règles TCP
-            seront ici.
+            Futures règles TCP
         */
     }
 
-    /* ===========================
-       UDP
-       =========================== */
+    /* ---------------- UDP ---------------- */
 
     else if (ip->protocol == IPPROTO_UDP)
     {
@@ -82,26 +91,18 @@ int firewall(struct xdp_md *ctx)
             return XDP_PASS;
 
         /*
-            Les futures règles UDP
-            seront ici.
+            Futures règles UDP
         */
     }
 
-    /* ===========================
-       ICMP
-       =========================== */
+    /* ---------------- ICMP ---------------- */
 
     else if (ip->protocol == IPPROTO_ICMP)
     {
         /*
-            Les futures règles ICMP
-            seront ici.
+            Futures règles ICMP
         */
     }
-
-    /* ===========================
-       Pour l'instant
-       =========================== */
 
     return XDP_PASS;
 }
