@@ -3,3 +3,4 @@ __pycache__/
 *.py[cod]
 .venv/
 doc/
+etat_du_projet.md
