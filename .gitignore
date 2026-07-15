@@ -4,3 +4,5 @@ __pycache__/
 .venv/
 doc/
 etat_du_projet.md
+*.o
+.vscode/

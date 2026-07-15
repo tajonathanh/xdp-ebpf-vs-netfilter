@@ -11,19 +11,11 @@
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_endian.h>
 
-/* Generic bounds-checked header walk helper.
- * NOTE: XDP has no connection tracking like Netfilter's conntrack module.
- * "ESTABLISHED,RELATED" from the firewall_v1.py iptables rules is only
- * approximated here (see firewall_xdp.c comments) — this is a known
- * limitation to call out in the report when comparing to the user-space
- * iptables version. */
-
 struct hdr_cursor {
     void *pos;
 };
 
-static __always_inline int parse_ethhdr(struct hdr_cursor *nh, void *data_end,
-                                         struct ethhdr **ethhdr) {
+static __always_inline int parse_ethhdr(struct hdr_cursor *nh, void *data_end, struct ethhdr **ethhdr) {
     struct ethhdr *eth = nh->pos;
     int hdrsize = sizeof(*eth);
 
@@ -35,8 +27,7 @@ static __always_inline int parse_ethhdr(struct hdr_cursor *nh, void *data_end,
     return bpf_ntohs(eth->h_proto);
 }
 
-static __always_inline int parse_iphdr(struct hdr_cursor *nh, void *data_end,
-                                        struct iphdr **iphdr) {
+static __always_inline int parse_iphdr(struct hdr_cursor *nh, void *data_end, struct iphdr **iphdr) {
     struct iphdr *iph = nh->pos;
     int hdrsize;
 
@@ -55,4 +46,4 @@ static __always_inline int parse_iphdr(struct hdr_cursor *nh, void *data_end,
     return iph->protocol;
 }
 
-#endif
+#endif /* XDP_COMMON_H */
