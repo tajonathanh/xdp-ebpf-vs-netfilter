@@ -45,26 +45,36 @@ static __always_inline void bump(void *map, __u32 idx) {
     if (v) __sync_fetch_and_add(v, 1);
 }
 
-static __always_inline int match_one_signature(__u8 *payload, void *data_end, __u32 sig_idx) {
+/*
+ * __noinline (real BPF-to-BPF call) instead of __always_inline:
+ * this function is called 3 times (once per signature) from xdp_dpi().
+ * If it were inlined, the verifier would have to re-analyze the full
+ * nested loop below 3 times, tripling the number of branch states it
+ * has to explore and pushing it straight into the "jumps too complex"
+ * (-E2BIG) ceiling. Compiling it once and calling it keeps the
+ * verifier's work bounded to a single analysis of the loop.
+ */
+static __noinline int match_one_signature(void *payload, void *data_end, __u32 sig_idx) {
     __u8 *sig = bpf_map_lookup_elem(&signatures, &sig_idx);
-    __u32 *lenp = bpf_map_lookup_elem(&sig_lens, &sig_idx);
-    if (!sig || !lenp || *lenp == 0 || *lenp > SIG_LEN) return 0;
-    
-    __u32 slen = *lenp;
+    __u32 *len_ptr = bpf_map_lookup_elem(&sig_lens, &sig_idx);
+    if (!sig || !len_ptr || *len_ptr != SIG_LEN) return 0; // exige un padding exact
 
-    #pragma unroll
+    #pragma clang loop unroll(disable)
     for (int offset = 0; offset < MAX_SCAN; offset++) {
-        __u8 *p = payload + offset;
-        if ((void *)(p + SIG_LEN) > data_end) break;
+        __u8 *cur = (__u8 *)payload + offset;
+        if ((void *)(cur + SIG_LEN) > data_end) break;
 
-        int matched = 1;
-        #pragma clang loop unroll(full)
-    for (int i = 0; i < NUM_SIGS; i++) {
-        for (int j = 0; j < SIG_LEN; j++) {
-            if (j >= (int)slen) break;
-            if (p[j] != sig[j]) { matched = 0; break; }
-        }
-        if (matched) return 1;
+        __u64 a0, a1, b0, b1;
+        __u32 a2, b2;
+        __builtin_memcpy(&a0, cur,      8);
+        __builtin_memcpy(&a1, cur + 8,  8);
+        __builtin_memcpy(&a2, cur + 16, 4);
+        __builtin_memcpy(&b0, sig,      8);
+        __builtin_memcpy(&b1, sig + 8,  8);
+        __builtin_memcpy(&b2, sig + 16, 4);
+
+        __u64 diff = (a0 ^ b0) | (a1 ^ b1) | (__u64)(a2 ^ b2);
+        if (diff == 0) return 1;
     }
     return 0;
 }
@@ -101,7 +111,6 @@ int xdp_dpi(struct xdp_md *ctx) {
         return XDP_PASS; 
     }
 
-    #pragma unroll
     for (__u32 i = 0; i < NUM_SIGS; i++) {
         if (match_one_signature(payload, data_end, i)) {
             bump(&detections, i);

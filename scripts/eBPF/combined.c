@@ -51,7 +51,7 @@ struct {
     __uint(max_entries, 1);
     __type(key, __u32);
     __type(value, struct fw_bucket);
-} http_new_conn_bucket SEC(".maps");
+} http_conn_bkt SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -146,7 +146,7 @@ static __always_inline void detection_bump(__u32 idx) {
 // ==========================================
 static __always_inline int http_new_conn_allowed(void) {
     __u32 key = 0;
-    struct fw_bucket *b = bpf_map_lookup_elem(&http_new_conn_bucket, &key);
+    struct fw_bucket *b = bpf_map_lookup_elem(&http_conn_bkt, &key);
     if (!b) return 1;
 
     __u64 now = bpf_ktime_get_ns();
@@ -214,8 +214,10 @@ static __always_inline int run_firewall(struct xdp_md *ctx, struct hdr_cursor *n
         if (blocked) { fw_bump(1); return XDP_DROP; }
 
         __u8 *sport_allowed = bpf_map_lookup_elem(&allowed_ports, &sport);
+        if (sport_allowed) { fw_bump(0); return XDP_PASS; }
+
         __u8 *dport_allowed = bpf_map_lookup_elem(&allowed_ports, &dport);
-        if (sport_allowed || dport_allowed) { fw_bump(0); return XDP_PASS; }
+        if (dport_allowed) { fw_bump(0); return XDP_PASS; }
 
         fw_bump(1); return XDP_DROP;
     }
@@ -276,26 +278,36 @@ static __always_inline int run_rate_limiter(struct xdp_md *ctx, struct hdr_curso
     return XDP_PASS;
 }
 
-static __always_inline int match_one_signature(void *payload, void *data_end, __u32 sig_idx) {
+/*
+ * __noinline (real BPF-to-BPF call) instead of __always_inline:
+ * this function is called NUM_SIGS times from run_dpi(). If it were
+ * inlined, the verifier would re-analyze the full nested loop below
+ * once per call site, multiplying the number of branch states it has
+ * to explore and risking the "jumps too complex" (-E2BIG) verifier
+ * error. Compiling it once and calling it keeps the verifier's work
+ * bounded to a single analysis of the loop.
+ */
+static __noinline int match_one_signature(void *payload, void *data_end, __u32 sig_idx) {
     __u8 *sig = bpf_map_lookup_elem(&signatures, &sig_idx);
     __u32 *len_ptr = bpf_map_lookup_elem(&sig_lens, &sig_idx);
-    if (!sig || !len_ptr || *len_ptr == 0 || *len_ptr > SIG_LEN) return 0;
-    
-    __u32 len = *len_ptr;
-    __u8 *p = payload;
+    if (!sig || !len_ptr || *len_ptr != SIG_LEN) return 0; // exige un padding exact
 
-    #pragma unroll
-    for (int i = 0; i < MAX_SCAN; i++) {
-        if ((void *)(p + i + len) > data_end) break;
-        int match = 1;
-        #pragma clang loop unroll(full)
-    for (int i = 0; i < NUM_SIGS; i++) {
-        for (int j = 0; j < SIG_LEN; j++) {
-            if (j >= (int)len) break;
-            if (p[i + j] != sig[j]) { match = 0; break; }
-        }
-        if (match) return 1;
-        }
+    #pragma clang loop unroll(disable)
+    for (int offset = 0; offset < MAX_SCAN; offset++) {
+        __u8 *cur = (__u8 *)payload + offset;
+        if ((void *)(cur + SIG_LEN) > data_end) break;
+
+        __u64 a0, a1, b0, b1;
+        __u32 a2, b2;
+        __builtin_memcpy(&a0, cur,      8);
+        __builtin_memcpy(&a1, cur + 8,  8);
+        __builtin_memcpy(&a2, cur + 16, 4);
+        __builtin_memcpy(&b0, sig,      8);
+        __builtin_memcpy(&b1, sig + 8,  8);
+        __builtin_memcpy(&b2, sig + 16, 4);
+
+        __u64 diff = (a0 ^ b0) | (a1 ^ b1) | (__u64)(a2 ^ b2);
+        if (diff == 0) return 1;
     }
     return 0;
 }
@@ -322,7 +334,6 @@ static __always_inline int run_dpi(struct xdp_md *ctx, struct hdr_cursor *nh, vo
     __u8 *payload = (__u8 *)tcph + tcp_hdrlen;
     if ((void *)payload >= data_end) { dpi_bump(0, 1); return XDP_PASS; }
 
-    #pragma unroll
     for (__u32 i = 0; i < NUM_SIGS; i++) {
         if (match_one_signature(payload, data_end, i)) {
             detection_bump(i); dpi_bump(1, 1); return XDP_DROP;

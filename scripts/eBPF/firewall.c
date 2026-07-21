@@ -35,7 +35,7 @@ struct {
     __uint(max_entries, 1);
     __type(key, __u32);
     __type(value, struct bucket);
-} http_new_conn_bucket SEC(".maps");
+} http_conn_bkt SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -52,7 +52,7 @@ static __always_inline void bump(__u32 idx) {
 
 static __always_inline int http_new_conn_allowed(void) {
     __u32 key = 0;
-    struct bucket *b = bpf_map_lookup_elem(&http_new_conn_bucket, &key);
+    struct bucket *b = bpf_map_lookup_elem(&http_conn_bkt, &key);
     if (!b)
         return 1;
 
@@ -136,9 +136,11 @@ int xdp_firewall(struct xdp_md *ctx) {
         if (blocked) { bump(1); return XDP_DROP; }
         
         __u8 *sport_allowed = bpf_map_lookup_elem(&allowed_ports, &sport);
+        if (sport_allowed) { bump(0); return XDP_PASS; }
+
         __u8 *dport_allowed = bpf_map_lookup_elem(&allowed_ports, &dport);
-        if (sport_allowed || dport_allowed) { bump(0); return XDP_PASS; }
-        
+        if (dport_allowed) { bump(0); return XDP_PASS; }
+
         bump(1); return XDP_DROP;
     }
     return XDP_PASS;

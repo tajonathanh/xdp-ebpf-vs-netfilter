@@ -46,4 +46,4 @@ static __always_inline int parse_iphdr(struct hdr_cursor *nh, void *data_end, st
     return iph->protocol;
 }
 
-#endif /* XDP_COMMON_H */
+#endif

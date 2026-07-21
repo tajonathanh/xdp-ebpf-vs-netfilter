@@ -70,47 +70,44 @@ def _cpu_deltas(before: dict, after: dict) -> dict:
     }
 
 
-def _run_pps_flood(server_ip: str, port: int, duration: int = 3, packet_len: int = 64):
-    """Generate a small-packet, high-pps flood against a (blocked) TCP port.
-
-    A firewall's ability to cheaply DROP a flood at high packets/second is
-    exactly the scenario where XDP/eBPF is expected to outperform netfilter
-    (which must traverse the full IP stack before a rule can even be
-    evaluated). Prefer hping3 (raw SYN flood) when available; otherwise
-    fall back to iperf3 in UDP mode with tiny packets and no bandwidth cap,
-    which is already a dependency used elsewhere in this test suite.
-    """
-    if shutil.which("hping3"):
-        proc = subprocess.run(
-            ["sudo", "hping3", "-S", "-p", str(port), "--flood", "-c", "20000", server_ip],
-            capture_output=True, text=True, timeout=duration + 5,
+def _run_pps_flood(server_ip, port, duration=3):
+    cmd = ["sudo", "hping3", "-S", "-p", str(port), "--flood", "-c", "20000", server_ip]
+    raw_output = ""
+    
+    try:
+        # Lancement du processus hping3
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
-        sent_match = re.search(r"(\d+)\s+packets transmitted", proc.stdout + proc.stderr)
-        return {
-            "tool": "hping3",
-            "packets_sent": int(sent_match.group(1)) if sent_match else None,
-            "duration_s": duration,
-        }
-    if shutil.which("iperf3"):
-        proc = subprocess.run(
-            ["iperf3", "-c", server_ip, "-p", str(port), "-u", "-b", "0", "-l", str(packet_len), "-t", str(duration), "-J"],
-            capture_output=True, text=True,
-        )
-        try:
-            data = json.loads(proc.stdout)
-            summary = data.get("end", {}).get("sum") or {}
-            packets = summary.get("packets")
-            seconds = summary.get("seconds")
-            return {
-                "tool": "iperf3_udp",
-                "packets_sent": packets,
-                "duration_s": seconds,
-                "pps": (packets / seconds) if packets and seconds else None,
-            }
-        except (json.JSONDecodeError, AttributeError):
-            return {"tool": "iperf3_udp", "packets_sent": None, "error": "parse_failed"}
-    return {"tool": None, "packets_sent": None, "error": "no_flood_tool_available"}
+        
+        # On laisse tourner le flood pendant la durée souhaitée
+        time.sleep(duration)
+        
+        # Envoi de SIGINT pour forcer hping3 à afficher ses statistiques
+        proc.send_signal(signal.SIGINT)
+        stdout, stderr = proc.communicate(timeout=3)
+        raw_output = stdout + stderr
 
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        stdout, stderr = proc.communicate()
+        raw_output = stdout + stderr
+    except Exception as e:
+        raw_output = f"Erreur lors du pps_flood: {e}"
+
+    # Extraction du nombre de paquets transmis (ex: "15000 packets transmitted")
+    match = re.search(r"(\d+)\s+packets transmitted", raw_output)
+    packets = int(match.group(1)) if match else 0
+    
+    # Calcul des paquets par seconde (PPS)
+    pps = round(packets / duration, 2) if duration > 0 else 0.0
+
+    # On retourne un dictionnaire compatible avec le reste du script
+    return {
+        "pps": pps,
+        "packets": packets,
+        "raw": raw_output
+    }
 
 def _run_concurrent(fn, args_list, max_workers):
     """See dpi_v1.py's _run_concurrent for the rationale."""
