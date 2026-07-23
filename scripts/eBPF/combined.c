@@ -9,6 +9,7 @@
 #define MAX_SCAN 192   
 #define SIG_LEN  20    
 #define NUM_SIGS 3
+#define SCAN_BUF_SIZE (MAX_SCAN + SIG_LEN) // 212 octets, tient largement sur la pile BPF
 
 struct fw_bucket {
     __u64 tokens;
@@ -279,6 +280,50 @@ static __always_inline int run_rate_limiter(struct xdp_md *ctx, struct hdr_curso
 }
 
 /*
+ * Contexte passé au callback bpf_loop() ci-dessous : buf pointe vers un
+ * buffer LOCAL (pile), pas vers le paquet — voir la note dans run_dpi().
+ */
+struct match_ctx {
+    __u8 *buf;
+    __u8 *sig;
+    int   found;
+};
+
+/*
+ * Callback pour bpf_loop(). Opère sur un buffer local déjà borné une seule
+ * fois par bpf_xdp_load_bytes(), donc le vérifieur traite chaque accès
+ * comme une lecture de tableau ordinaire, plutôt que de l'arithmétique de
+ * pointeur paquet.
+ *
+ * bpf_loop() vérifie ce callback UNE SEULE FOIS, indépendamment du site
+ * d'appel : il ne connaît pas la valeur réelle de nr_loops passée à
+ * bpf_loop() et traite donc `index` comme un u32 non borné. Sans le test
+ * explicite ci-dessous sur une constante littérale, le vérifieur ne peut
+ * pas prouver que `m->buf + index` reste dans les limites du buffer local
+ * (pile) et rejette la lecture avec "invalid unbounded variable-offset
+ * read from stack" (-EACCES).
+ */
+static long scan_cb(__u32 index, void *ctx) {
+    struct match_ctx *m = ctx;
+
+    if (index > MAX_SCAN)
+        return 1;
+
+    __u8 *cur = m->buf + index;
+
+    __u64 diff = 0;
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < SIG_LEN; i++)
+        diff |= (__u64)(cur[i] ^ m->sig[i]);
+
+    if (diff == 0) {
+        m->found = 1;
+        return 1; // retour non nul: arrête bpf_loop() plus tôt
+    }
+    return 0;
+}
+
+/*
  * __noinline (real BPF-to-BPF call) instead of __always_inline:
  * this function is called NUM_SIGS times from run_dpi(). If it were
  * inlined, the verifier would re-analyze the full nested loop below
@@ -287,29 +332,16 @@ static __always_inline int run_rate_limiter(struct xdp_md *ctx, struct hdr_curso
  * error. Compiling it once and calling it keeps the verifier's work
  * bounded to a single analysis of the loop.
  */
-static __noinline int match_one_signature(void *payload, void *data_end, __u32 sig_idx) {
+static __noinline int match_one_signature(__u8 *buf, __u32 buf_len, __u32 sig_idx) {
     __u8 *sig = bpf_map_lookup_elem(&signatures, &sig_idx);
     __u32 *len_ptr = bpf_map_lookup_elem(&sig_lens, &sig_idx);
     if (!sig || !len_ptr || *len_ptr != SIG_LEN) return 0; // exige un padding exact
+    if (buf_len < SIG_LEN) return 0;
 
-    #pragma clang loop unroll(disable)
-    for (int offset = 0; offset < MAX_SCAN; offset++) {
-        __u8 *cur = (__u8 *)payload + offset;
-        if ((void *)(cur + SIG_LEN) > data_end) break;
-
-        __u64 a0, a1, b0, b1;
-        __u32 a2, b2;
-        __builtin_memcpy(&a0, cur,      8);
-        __builtin_memcpy(&a1, cur + 8,  8);
-        __builtin_memcpy(&a2, cur + 16, 4);
-        __builtin_memcpy(&b0, sig,      8);
-        __builtin_memcpy(&b1, sig + 8,  8);
-        __builtin_memcpy(&b2, sig + 16, 4);
-
-        __u64 diff = (a0 ^ b0) | (a1 ^ b1) | (__u64)(a2 ^ b2);
-        if (diff == 0) return 1;
-    }
-    return 0;
+    struct match_ctx mctx = { .buf = buf, .sig = sig, .found = 0 };
+    __u32 nr_loops = buf_len - SIG_LEN + 1;
+    bpf_loop(nr_loops, scan_cb, &mctx, 0);
+    return mctx.found;
 }
 
 static __always_inline int run_dpi(struct xdp_md *ctx, struct hdr_cursor *nh, void *data_end, int ip_proto) {
@@ -334,8 +366,39 @@ static __always_inline int run_dpi(struct xdp_md *ctx, struct hdr_cursor *nh, vo
     __u8 *payload = (__u8 *)tcph + tcp_hdrlen;
     if ((void *)payload >= data_end) { dpi_bump(0, 1); return XDP_PASS; }
 
+    // Bornage unique contre le paquet, fait une fois, hors de toute boucle
+    // dynamique — c'est le pattern que le vérifieur accepte proprement.
+    __u32 avail = (__u32)((long)data_end - (long)payload);
+    if (avail > SCAN_BUF_SIZE) avail = SCAN_BUF_SIZE;
+
+    // Barrière de compilation : sans elle, clang recompile le test
+    // `avail == 0` plus bas en une comparaison directe des pointeurs
+    // (`data_end == payload`) au lieu d'utiliser le registre `avail` dont
+    // les bornes viennent d'être resserrées ci-dessus (<= SCAN_BUF_SIZE).
+    // Le vérifieur ne relie alors jamais "avail != 0" à la valeur
+    // réellement passée en argument de taille à bpf_xdp_load_bytes, et
+    // rejette l'appel avec "invalid zero-sized read".
+    asm volatile("" : "+r"(avail));
+
+    // Copie la fenêtre de scan dans un buffer local (non-paquet) via un
+    // seul appel d'assistance. bpf_xdp_load_bytes() fait son propre
+    // bornage côté noyau, donc le vérifieur ne voit qu'un seul appel, pas
+    // N lectures paquet déroulées. Nécessite kernel >= 5.10.
+    __u8 buf[SCAN_BUF_SIZE] = {};
+    __u32 pkt_off = (__u32)((long)payload - (long)((void *)(long)ctx->data));
+
+    if (avail == 0) {
+        dpi_bump(0, 1);
+        return XDP_PASS;
+    }
+
+    if (bpf_xdp_load_bytes(ctx, pkt_off, buf, avail) < 0) {
+        dpi_bump(0, 1);
+        return XDP_PASS;
+    }
+
     for (__u32 i = 0; i < NUM_SIGS; i++) {
-        if (match_one_signature(payload, data_end, i)) {
+        if (match_one_signature(buf, avail, i)) {
             detection_bump(i); dpi_bump(1, 1); return XDP_DROP;
         }
     }

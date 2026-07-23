@@ -70,39 +70,51 @@ def _cpu_deltas(before: dict, after: dict) -> dict:
     }
 
 
+import subprocess
+import signal
+import time
+import re
+
 def _run_pps_flood(server_ip, port, duration=3):
     cmd = ["sudo", "hping3", "-S", "-p", str(port), "--flood", "-c", "20000", server_ip]
     raw_output = ""
+    proc = None
     
     try:
-        # Lancement du processus hping3
+        # Lancement de hping3
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
         
-        # On laisse tourner le flood pendant la durée souhaitée
+        # Attente du flood
         time.sleep(duration)
         
-        # Envoi de SIGINT pour forcer hping3 à afficher ses statistiques
+        # Arrêt propre pour récupérer le rapport hping3
         proc.send_signal(signal.SIGINT)
         stdout, stderr = proc.communicate(timeout=3)
         raw_output = stdout + stderr
 
     except subprocess.TimeoutExpired:
-        proc.kill()
-        stdout, stderr = proc.communicate()
-        raw_output = stdout + stderr
+        if proc:
+            proc.terminate()
+            stdout, stderr = proc.communicate()
+            raw_output = stdout + stderr
     except Exception as e:
         raw_output = f"Erreur lors du pps_flood: {e}"
+    finally:
+        # Sécurité absolue : si le processus tourne toujours (ex: Ctrl+C), on le tue
+        if proc and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
-    # Extraction du nombre de paquets transmis (ex: "15000 packets transmitted")
+    # Extraction des métriques
     match = re.search(r"(\d+)\s+packets transmitted", raw_output)
     packets = int(match.group(1)) if match else 0
-    
-    # Calcul des paquets par seconde (PPS)
     pps = round(packets / duration, 2) if duration > 0 else 0.0
 
-    # On retourne un dictionnaire compatible avec le reste du script
     return {
         "pps": pps,
         "packets": packets,

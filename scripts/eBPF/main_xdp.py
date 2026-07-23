@@ -211,6 +211,13 @@ def configure_firewall_maps(loader: XdpProgram):
         loader.update("allowed_ports", struct.pack("<H", 22), struct.pack("<B", 1))
         loader.update("allowed_ports", struct.pack("<H", HTTP_PORT), struct.pack("<B", 1))
         loader.update("allowed_ports", struct.pack("<H", 53), struct.pack("<B", 1))
+        # IPERF_PORT doit être whitelisté ici aussi : en mode combiné, run_firewall()
+        # s'exécute avant run_rate_limiter() sur tout le trafic entrant. Sans cette
+        # ligne, le firewall droppe (politique deny-by-default) tout le trafic de
+        # retour iperf3 (port source 5201) avant qu'il n'atteigne le rate limiter,
+        # ce qui mesure un débit de 0 Mbps alors que le rate limiter lui-même
+        # fonctionne correctement.
+        loader.update("allowed_ports", struct.pack("<H", IPERF_PORT), struct.pack("<B", 1))
 
         loader.update("blocked_ports", struct.pack("<H", 23), struct.pack("<B", 1))
         loader.update("blocked_ports", struct.pack("<H", 445), struct.pack("<B", 1))

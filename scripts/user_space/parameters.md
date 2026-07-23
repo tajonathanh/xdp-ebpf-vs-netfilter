@@ -277,3 +277,41 @@ INTERFACE=enp0s8 python3 test/main_v1.py
 ```
 
 Then choose `2` for combined mode.
+
+## Métriques choisies et pourquoi elles sont intéressantes
+
+Chaque métrique collectée par les 4 scripts répond à une question précise pour le mémoire/rapport, plutôt que d'être un chiffre collecté "parce que disponible". Le regroupement ci-dessous suit les questions de recherche, pas l'ordre d'apparition dans le JSON.
+
+### Latence et disponibilité du service (`ping_avg_ms`, `ping_loss_pct`, `http_status`, `http_time_total_s`)
+- Répond à : *"Le stack de défense dégrade-t-il l'expérience d'un utilisateur légitime ?"*
+- Intéressant parce que c'est le compromis central de toute solution de sécurité réseau : bloquer le trafic malveillant sans pénaliser le trafic normal. Une hausse de `ping_avg_ms` ou de `http_time_total_s` entre le profil `simple` et un profil sous charge (`saturated`, `malicious`) quantifie directement ce coût.
+- `ping_loss_pct` sert aussi de garde-fou : une perte de paquets anormale sur le profil `simple` indiquerait un problème de configuration (règle trop agressive) plutôt qu'un effet attendu de la charge.
+
+### Débit et qualité du transport (`throughput_mbps`, `throughput_retransmits`, `throughput_lost_packets`)
+- Répond à : *"Quelle est la capacité réelle du lien une fois le rate limiter et le firewall actifs ?"*
+- `throughput_mbps` valide que le rate limiter `tc`/HTB applique bien la limite annoncée (comparaison attendue vs mesurée) plutôt que de se fier à la seule configuration déclarée.
+- `throughput_retransmits`/`throughput_lost_packets` distinguent une limitation de bande passante "propre" (le lien est simplement plus lent) d'une dégradation "sale" (pertes, retransmissions TCP) — deux effets différents à documenter séparément dans l'analyse.
+
+### Débit en paquets/seconde (`pps_probe` / `pps_flood`)
+- Répond à : *"Le chemin de traitement tient-il la charge quand le nombre de paquets par seconde augmente, indépendamment du volume total en Mbps ?"*
+- Intéressant précisément parce qu'un test de débit classique (gros segments TCP) ne sature quasiment jamais le chemin de réception. Un test en petits paquets UDP force chaque paquet à traverser individuellement la chaîne de règles netfilter — la métrique la plus pertinente pour une comparaison future avec XDP/eBPF (voir section en tête de document), car c'est là qu'un gain de performance apparaîtrait le plus nettement.
+
+### Détection applicative (`kernel_log_count`, `iptables_hits`)
+- Répond à : *"La DPI par correspondance de chaîne détecte-t-elle effectivement les charges malveillantes envoyées, et seulement celles-ci ?"*
+- Un `iptables_hits` élevé sur le profil `malicious` et proche de zéro sur `simple`/`saturated` valide à la fois la détection (vrais positifs) et l'absence de faux positifs sur du trafic bénin — les deux faces nécessaires pour juger une DPI utilisable.
+- `kernel_log_count` recoupe `iptables_hits` via une source indépendante (le journal noyau plutôt que le compteur de règle iptables), ce qui permet de repérer une éventuelle incohérence entre la règle de log et la règle de comptage.
+
+### Limite du string-matching sur trafic chiffré (`https_bypass_demo`)
+- Répond à : *"Cette DPI reste-t-elle efficace si le trafic malveillant passe par HTTPS ?"*
+- Intéressant parce que c'est une limite structurelle (et non un bug) de l'approche par inspection de payload en clair : le résultat attendu et documenté est que la détection tombe à zéro en HTTPS, ce qui constitue en soi un résultat de mémoire plutôt qu'un échec de test.
+
+### Coût système (`cpu.softirq_pct`, `cpu.irq_pct`, `cpu.context_switches`)
+- Répond à : *"Quel est le coût, côté machine, du traitement réseau lui-même — indépendamment de ce que l'utilisateur observe en latence/débit ?"*
+- `softirq_pct` est la métrique centrale ici : c'est le contexte d'exécution des hooks netfilter et de la réception réseau, donc le point de comparaison direct et attendu avec un futur stack XDP/eBPF (censé y passer beaucoup moins de temps par paquet).
+- `context_switches` complète cette lecture en donnant un indicateur de la pression globale sur l'ordonnanceur pendant le test, utile pour expliquer une variance inhabituelle entre deux runs du même profil.
+
+### Traçabilité de la mesure (`stack`, `environment`, `concurrent_users`)
+- Répond à : *"Ce résultat est-il comparable à un autre run, aujourd'hui ou plus tard dans le projet ?"*
+- `stack` permet de regrouper/filtrer les résultats une fois une implémentation XDP/eBPF ajoutée, sans changer le format ni les noms de fichiers.
+- `environment` (versions noyau/iptables/tc/iperf3) permet d'écarter l'hypothèse qu'un écart de résultats vienne d'une mise à jour système plutôt que du code testé.
+- `concurrent_users` documente explicitement la seule variable de charge volontairement variable d'un run à l'autre (voir section sur le timing déterministe) : toute différence de résultat reste ainsi attribuable à un paramètre contrôlé, pas à un artefact de mesure.

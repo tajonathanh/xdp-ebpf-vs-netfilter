@@ -14,7 +14,7 @@ CFLAGS  := -O2 -g -target bpf -Wall
 # Chemins d'inclusion (INCLUDES)
 # Le triplet multiarch (ex: x86_64-linux-gnu) est détecté dynamiquement pour
 # rester portable entre x86_64 / arm64, au lieu d'être figé en dur.
-MULTIARCH := $(shell $(CC) -dumpmachine 2>/dev/null || uname -m)
+MULTIARCH := $(shell dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || $(CC) -dumpmachine 2>/dev/null || uname -m)
 INCLUDES  := -I/usr/include -I/usr/include/$(MULTIARCH)
 ifneq ($(wildcard /usr/include/bpf),)
 INCLUDES  += -I/usr/include/bpf
