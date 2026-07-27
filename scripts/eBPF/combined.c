@@ -423,6 +423,8 @@ int xdp_combined_stack(struct xdp_md *ctx) {
     int ip_proto = parse_iphdr(&ip_nh, data_end, &iph);
     if (ip_proto < 0) return XDP_PASS;
 
+    if (!peer_filter_pass(iph)) return XDP_PASS;
+
     if (run_firewall(ctx, &nh, data_end, ip_proto) == XDP_DROP) return XDP_DROP;
     if (run_rate_limiter(ctx, &nh, data_end, ip_proto) == XDP_DROP) return XDP_DROP;
     if (run_dpi(ctx, &nh, data_end, ip_proto) == XDP_DROP) return XDP_DROP;

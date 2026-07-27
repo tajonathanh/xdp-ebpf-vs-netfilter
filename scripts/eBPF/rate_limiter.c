@@ -46,6 +46,8 @@ int xdp_rate_limiter(struct xdp_md *ctx) {
     int ip_proto = parse_iphdr(&nh, data_end, &iph);
     if (ip_proto < 0 || ip_proto != IPPROTO_TCP) return XDP_PASS;
 
+    if (!peer_filter_pass(iph)) return XDP_PASS;
+
     struct tcphdr *tcph = nh.pos;
     if ((void *)tcph + sizeof(*tcph) > data_end) return XDP_PASS;
 

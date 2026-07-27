@@ -15,6 +15,8 @@ import json
 import csv
 import struct
 import socket
+import signal
+import atexit
 import subprocess
 import shutil
 from pathlib import Path
@@ -38,6 +40,57 @@ REPEATS = int(os.environ.get("REPEATS", "3"))
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 CSV_FILE = RESULTS_DIR / "master_benchmarks.csv"
+
+# ==========================================
+# NETTOYAGE GLOBAL : Ctrl+C, SIGTERM, ou toute
+# sortie inattendue ne doivent JAMAIS laisser un
+# programme XDP attaché à l'interface.
+# ==========================================
+# Référence vers le loader actuellement attaché (le cas échéant), pour que
+# le gestionnaire de signal et le hook atexit puissent le détacher même si
+# l'interruption survient au milieu d'un subprocess.run() (ping, curl,
+# iperf3...), donc en dehors du try/finally local de run_benchmark_cycle.
+_active_loader = None
+
+
+def _cleanup_active_loader():
+    """Détache le hook XDP actif, si présent. Idempotent : sans effet si
+    aucun loader n'est actif ou si le détachement a déjà eu lieu."""
+    global _active_loader
+    loader = _active_loader
+    if loader is None:
+        return
+    try:
+        print("\n[!] Nettoyage : détachement du hook XDP en cours...")
+        loader.detach()
+        print("[*] Hook XDP libéré et détaché (nettoyage).")
+    except Exception as e:
+        print(f"[!] ATTENTION : échec du détachement automatique ({e}).")
+        print(f"    Vérifiez manuellement avec : sudo ip link set dev {INTERFACE} xdp off")
+    finally:
+        _active_loader = None
+
+
+def _handle_termination_signal(signum, frame):
+    try:
+        name = signal.Signals(signum).name
+    except ValueError:
+        name = str(signum)
+    print(f"\n[!] Signal {name} reçu — arrêt propre en cours (Ctrl+C répété = pas plus rapide, patientez).")
+    _cleanup_active_loader()
+    sys.exit(130 if signum == signal.SIGINT else 143)
+
+
+# Enregistrés au chargement du module : couvre aussi bien les Ctrl+C reçus
+# pendant les input() de l'étape de configuration que ceux reçus en plein
+# milieu d'un test de trafic.
+signal.signal(signal.SIGINT, _handle_termination_signal)
+signal.signal(signal.SIGTERM, _handle_termination_signal)
+# Filet de sécurité supplémentaire : couvre les sorties par exception non
+# interceptée ou par sys.exit() ailleurs dans le script (atexit ne se
+# déclenche pas sur un SIGKILL, mais rien ne peut s'en prémunir de toute
+# façon).
+atexit.register(_cleanup_active_loader)
 
 # ==========================================
 # OUTILS DE STATISTIQUES CPU & SYSTÈME
@@ -74,8 +127,26 @@ def _cpu_deltas(before: dict, after: dict) -> dict:
 # ==========================================
 # CHARGEUR XDP STATIQUE (ip link + bpftool, sans JIT)
 # ==========================================
-def _run(cmd, **kwargs):
-    return subprocess.run(cmd, capture_output=True, text=True, **kwargs)
+def _run(cmd, timeout=15, **kwargs):
+    """Wrapper robuste autour de subprocess.run.
+
+    Toute commande (ip, bpftool...) est bornée dans le temps par défaut :
+    une commande bloquée (bpftool qui attend sur un verrou noyau, interface
+    qui ne répond pas...) ne doit jamais figer le script indéfiniment.
+    En cas d'échec (timeout, binaire absent, erreur OS quelconque), on
+    renvoie un CompletedProcess synthétique en échec plutôt que de laisser
+    l'exception remonter : tous les appelants de _run() se contentent déjà
+    de tester res.returncode / res.stderr, donc aucun autre changement
+    n'est nécessaire pour qu'ils gèrent proprement ce cas.
+    """
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kwargs)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, stdout="", stderr=f"[timeout après {timeout}s] commande interrompue : {' '.join(cmd)}")
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(cmd, 127, stdout="", stderr=f"commande introuvable : {cmd[0]}")
+    except OSError as e:
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f"erreur système lors de l'exécution de '{cmd[0]}' : {e}")
 
 def _require_tool(name, hint):
     if shutil.which(name) is None:
@@ -204,6 +275,27 @@ class XdpProgram:
 # ==========================================
 # CONFIGURATION DES MAPS
 # ==========================================
+def configure_peer_filter(loader: XdpProgram):
+    """
+    Restreint le programme XDP chargé au trafic impliquant SERVER_IP (comme
+    source OU destination), exactement comme SERVER_IP désigne déjà la seule
+    machine ciblée côté user_space (ping/curl/iperf3). Sans ça, un programme
+    XDP attaché sur INTERFACE traite tout paquet reçu, quelle que soit son
+    adresse — indifférent sur deux VM isolées avec un lien dédié, mais plus
+    du tout sur deux machines physiques distinctes si l'interface voit
+    aussi d'autres hôtes/du bruit réseau.
+    Appelée pour tous les modes (isolé, séquentiel, combiné) car le map
+    'peer_cfg' est présent dans les 4 objets .o (défini dans common.h).
+    """
+    if not loader.has_map("peer_cfg"):
+        return
+    try:
+        peer_bytes = socket.inet_aton(SERVER_IP)  # déjà en network byte order
+        loader.update("peer_cfg", struct.pack("<I", 0), peer_bytes)
+        print(f"[*] Filtre XDP restreint au pair {SERVER_IP}.")
+    except (OSError, KeyError, RuntimeError) as e:
+        print(f"[!] Filtre par adresse IP ignoré ({e})")
+
 def configure_firewall_maps(loader: XdpProgram):
     if not loader.has_map("allowed_ports"):
         return
@@ -274,19 +366,19 @@ def _run_curl(agent_signature: str = None) -> bool:
     if agent_signature:
         cmd.extend(["-A", agent_signature])
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
         return res.stdout.strip() == "200"
-    except Exception:
+    except (subprocess.TimeoutExpired, OSError, ValueError):
         return False
 
 def _run_iperf_client(duration=4) -> float:
     cmd = ["iperf3", "-c", SERVER_IP, "-p", str(IPERF_PORT), "-t", str(duration), "-J"]
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=duration + 15)
         data = json.loads(res.stdout)
         bits = data.get("end", {}).get("sum_received", {}).get("bits_per_second", 0)
         return bits / 1_000_000
-    except Exception:
+    except (subprocess.TimeoutExpired, OSError, ValueError, json.JSONDecodeError):
         return 0.0
 
 def execute_traffic_plan(profile, module_name):
@@ -294,23 +386,36 @@ def execute_traffic_plan(profile, module_name):
     metrics = {}
 
     if module_name in ["firewall", "sequential", "combined"]:
-        ping_res = subprocess.run(["ping", "-c", "3", "-W", "1", SERVER_IP], capture_output=True, text=True)
-        metrics["ping_ok"] = "0% packet loss" in ping_res.stdout
+        try:
+            ping_res = subprocess.run(["ping", "-c", "3", "-W", "1", SERVER_IP], capture_output=True, text=True, timeout=10)
+            metrics["ping_ok"] = "0% packet loss" in ping_res.stdout
+        except (subprocess.TimeoutExpired, OSError) as e:
+            print(f"[!] Ping vers {SERVER_IP} a échoué/expiré ({e}).")
+            metrics["ping_ok"] = False
+
         metrics["port_80_allowed"] = _probe_tcp_port(HTTP_PORT)
         metrics["port_23_blocked"] = not _probe_tcp_port(23)
 
         if profile in ["saturated", "malicious"] and shutil.which("hping3"):
             print("[Trafic] Lancement d'un flood SYN par hping3...")
-            subprocess.run(["sudo", "hping3", "-S", "-p", "23", "--flood", "-c", "4000", SERVER_IP], capture_output=True)
+            try:
+                subprocess.run(["sudo", "hping3", "-S", "-p", "23", "--flood", "-c", "4000", SERVER_IP],
+                               capture_output=True, timeout=30)
+            except (subprocess.TimeoutExpired, OSError) as e:
+                print(f"[!] Flood hping3 interrompu/échoué ({e}) — poursuite du test.")
 
     if module_name in ["dpi", "sequential", "combined"]:
-        with ThreadPoolExecutor(max_workers=CONCURRENT_USERS) as executor:
-            futures = [executor.submit(_run_curl, "Mozilla/5.0 (Benign)")]
-            if profile == "malicious":
-                futures.append(executor.submit(_run_curl, "malicious_payload_test"))
-                futures.append(executor.submit(_run_curl, "sqlmap"))
-            results = [f.result() for f in futures]
-            metrics["http_success_rate"] = sum(1 for r in results if r) / len(results)
+        try:
+            with ThreadPoolExecutor(max_workers=CONCURRENT_USERS) as executor:
+                futures = [executor.submit(_run_curl, "Mozilla/5.0 (Benign)")]
+                if profile == "malicious":
+                    futures.append(executor.submit(_run_curl, "malicious_payload_test"))
+                    futures.append(executor.submit(_run_curl, "sqlmap"))
+                results = [f.result() for f in futures]
+                metrics["http_success_rate"] = sum(1 for r in results if r) / len(results)
+        except Exception as e:
+            print(f"[!] Sonde HTTP/DPI échouée ({e}).")
+            metrics["http_success_rate"] = 0.0
 
     if module_name in ["rate_limiter", "sequential", "combined"]:
         duration = 6 if profile == "saturated" else 4
@@ -325,6 +430,7 @@ def execute_traffic_plan(profile, module_name):
 # CYCLE DE VIE ET CHARGEMENT STATIQUE eBPF
 # ==========================================
 def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, profile):
+    global _active_loader
     print(f"\n--- Initialisation XDP : {module_label} (Profil: {profile}) ---")
 
     base_dir = Path(__file__).resolve().parent
@@ -341,7 +447,11 @@ def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, prof
         print(f"    Avez-vous oublié d'exécuter la commande 'make' dans le dossier eBPF ?")
         return None
 
-    cpu_before = _read_proc_stat()
+    try:
+        cpu_before = _read_proc_stat()
+    except (OSError, ValueError) as e:
+        print(f"[!] Impossible de lire /proc/stat avant le test ({e}) — les métriques CPU seront absentes.")
+        cpu_before = None
 
     # Chargement statique du .o produit par le Makefile via 'ip link' (libbpf),
     # aucune compilation n'a lieu ici : function_name doit correspondre à la
@@ -350,28 +460,70 @@ def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, prof
     loader = XdpProgram(full_o_path, INTERFACE)
     try:
         loader.attach(section="xdp")
-    except RuntimeError as e:
+    except Exception as e:
         print(f"[!] ERREUR CRITIQUE : échec du chargement/attache de '{full_o_path.name}' : {e}")
+        # attach() détache déjà l'existant avant de tenter le chargement,
+        # donc rien ne devrait être resté accroché ici, mais un détachement
+        # défensif ne coûte rien en cas d'échec partiel.
+        try:
+            loader.detach()
+        except Exception:
+            pass
         return None
+
+    # À partir d'ici, un programme XDP est réellement attaché à l'interface :
+    # on l'enregistre comme "actif" pour que le gestionnaire de signal /
+    # atexit puisse le détacher même si tout ce qui suit plante ou est
+    # interrompu (Ctrl+C pendant execute_traffic_plan, par exemple).
+    _active_loader = loader
 
     print(f"[*] Hook XDP attaché sur l'interface {INTERFACE} (mode {loader.mode}, fonction {function_name}).")
 
     extra_metrics = {}
+    status = "ok"
     try:
-        if map_config_fn:
-            map_config_fn(loader)
+        try:
+            configure_peer_filter(loader)
+        except Exception as e:
+            print(f"[!] Filtre par adresse IP ignoré ({e})")
 
-        extra_metrics = execute_traffic_plan(profile, module_label)
+        if map_config_fn:
+            try:
+                map_config_fn(loader)
+            except Exception as e:
+                print(f"[!] Configuration des maps du module échouée ({e}) — le module tourne avec ses valeurs par défaut.")
+                status = "partial (config maps)"
+
+        try:
+            extra_metrics = execute_traffic_plan(profile, module_label)
+        except Exception as e:
+            print(f"[-] Erreur durant la génération de trafic : {e}")
+            status = "partial (traffic)"
+
         _display_live_kernel_stats(loader, module_label)
 
     except Exception as e:
-        print(f"[-] Erreur durant l'évaluation : {e}")
+        # Filet de sécurité final : ne devrait plus rien remonter jusqu'ici
+        # vu les try/except ci-dessus, mais on ne veut sous aucun prétexte
+        # sauter le detach() du bloc finally pour une erreur non prévue.
+        print(f"[-] Erreur inattendue durant l'évaluation : {e}")
+        status = "error"
     finally:
-        loader.detach()
-        print("[*] Hook XDP libéré et détaché.")
+        try:
+            loader.detach()
+            print("[*] Hook XDP libéré et détaché.")
+        except Exception as e:
+            print(f"[!] ATTENTION : échec du détachement du hook XDP ({e}).")
+            print(f"    Vérifiez manuellement avec : sudo ip link set dev {INTERFACE} xdp off")
+        finally:
+            _active_loader = None
 
-    cpu_after = _read_proc_stat()
-    cpu_deltas = _cpu_deltas(cpu_before, cpu_after)
+    try:
+        cpu_after = _read_proc_stat()
+        cpu_deltas = _cpu_deltas(cpu_before, cpu_after) if cpu_before is not None else {}
+    except (OSError, ValueError) as e:
+        print(f"[!] Impossible de lire /proc/stat après le test ({e}) — les métriques CPU seront absentes.")
+        cpu_deltas = {}
 
     report_data = {
         "module": module_label,
@@ -382,7 +534,7 @@ def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, prof
         "concurrent_users": CONCURRENT_USERS,
         "cpu_softirq_pct": cpu_deltas.get("softirq_pct"),
         "cpu_context_switches": cpu_deltas.get("context_switches"),
-        "status": "ok",
+        "status": status,
         "extra_metrics_json": json.dumps(extra_metrics)
     }
 
@@ -406,70 +558,121 @@ def _display_live_kernel_stats(loader: XdpProgram, label):
     print("[*] ----------------------------------------")
 
 def _save_to_csv(row_dict):
-    file_exists = CSV_FILE.exists()
     ordered_fieldnames = [
         "module", "stack", "target", "traffic_profile", "repeats",
         "concurrent_users", "cpu_softirq_pct", "cpu_context_switches",
         "status", "extra_metrics_json"
     ]
-    with CSV_FILE.open("a", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=ordered_fieldnames)
-        if not file_exists:
-            writer.writeheader()
-        writer.writerow(row_dict)
-    print(f"[OK] Métriques écrites dans {CSV_FILE}")
+    try:
+        file_exists = CSV_FILE.exists()
+        with CSV_FILE.open("a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=ordered_fieldnames)
+            if not file_exists:
+                writer.writeheader()
+            writer.writerow(row_dict)
+        print(f"[OK] Métriques écrites dans {CSV_FILE}")
+    except OSError as e:
+        # Disque plein, permissions, chemin supprimé entre-temps... Les
+        # données restent disponibles dans report_data / le JSON affiché à
+        # l'écran ; on ne fait pas échouer tout le run pour un problème
+        # d'écriture du CSV.
+        print(f"[!] Échec de l'écriture du CSV ({e}). Données de ce cycle :")
+        print(f"    {json.dumps(row_dict)}")
 
 # ==========================================
 # INTERFACE UTILISATEUR DE PILOTAGE
 # ==========================================
+def _safe_input(prompt: str) -> str:
+    """input() qui traite une entrée non interactive (stdin fermé/redirigé,
+    EOF) comme une sortie propre plutôt qu'une exception qui remonterait
+    brute. Le Ctrl+C est normalement intercepté par le gestionnaire de
+    signal installé plus haut avant même d'atteindre ce point ; le except
+    KeyboardInterrupt ci-dessous n'est qu'une double sécurité."""
+    try:
+        return input(prompt)
+    except EOFError:
+        print("\n[!] Entrée standard fermée (EOF) — impossible de lire la réponse. Sortie.")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        _handle_termination_signal(signal.SIGINT, None)
+
+
 if __name__ == "__main__":
-    _check_sudo()
+    try:
+        _check_sudo()
 
-    print("==================================================")
-    print("   BENCHMARK KERNEL-SPACE eBPF/XDP AUTOMATISÉ     ")
-    print("==================================================")
+        print("==================================================")
+        print("   BENCHMARK KERNEL-SPACE eBPF/XDP AUTOMATISÉ     ")
+        print("==================================================")
 
-    print("Étape 1 : Choisissez le profil de simulation de trafic :")
-    print("  1) simple (Léger / Baseline)")
-    print("  2) saturated (Charge iPerf maximale / Saturation)")
-    print("  3) malicious (Requêtes avec signatures et flood)")
+        print("Étape 1 : Choisissez le profil de simulation de trafic :")
+        print("  1) simple (Léger / Baseline)")
+        print("  2) saturated (Charge iPerf maximale / Saturation)")
+        print("  3) malicious (Requêtes avec signatures et flood)")
 
-    traffic_choice = input("Votre choix (1-3) : ").strip()
-    profile_map = {"1": "simple", "2": "saturated", "3": "malicious"}
-    if traffic_choice not in profile_map:
-        print("[!] Choix invalide. Sortie.")
+        traffic_choice = _safe_input("Votre choix (1-3) : ").strip()
+        profile_map = {"1": "simple", "2": "saturated", "3": "malicious"}
+        if traffic_choice not in profile_map:
+            print("[!] Choix invalide. Sortie.")
+            sys.exit(1)
+        chosen_profile = profile_map[traffic_choice]
+
+        print("\nÉtape 2 : Sélectionnez la protection eBPF à évaluer :")
+        print("  1) Firewall isolé (firewall.o)")
+        print("  2) DPI isolé (dpi.o)")
+        print("  3) Rate Limiter isolé (rate_limiter.o)")
+        print("  4) Mode SÉQUENTIEL (1, puis 2, puis 3)")
+        print("  5) Mode COMBINÉ GLOBAL (Pile complète combined.o)")
+
+        mode_choice = _safe_input("Votre choix (1-5) : ").strip()
+
+        # NOTEZ LES EXTENSIONS .o ICI !
+        targets = {
+            "1": [("firewall.o", "xdp_firewall", configure_firewall_maps, "firewall")],
+            "2": [("dpi.o", "xdp_dpi", configure_dpi_maps, "dpi")],
+            "3": [("rate_limiter.o", "xdp_rate_limiter", configure_rate_limiter_maps, "rate_limiter")],
+            "4": [
+                ("firewall.o", "xdp_firewall", configure_firewall_maps, "firewall"),
+                ("dpi.o", "xdp_dpi", configure_dpi_maps, "dpi"),
+                ("rate_limiter.o", "xdp_rate_limiter", configure_rate_limiter_maps, "rate_limiter")
+            ],
+            "5": [("combined.o", "xdp_combined_stack",
+                   lambda loader: [configure_firewall_maps(loader), configure_dpi_maps(loader), configure_rate_limiter_maps(loader)],
+                   "combined")]
+        }
+
+        if mode_choice not in targets:
+            print("[!] Choix de module invalide.")
+            sys.exit(1)
+
+        any_success = False
+        for o_file_name, func, config_fn, label in targets[mode_choice]:
+            try:
+                result = run_benchmark_cycle(o_file_name, func, config_fn, label, chosen_profile)
+                if result is not None:
+                    any_success = True
+            except Exception as e:
+                # run_benchmark_cycle gère déjà ses propres erreurs internes ;
+                # ceci ne devrait donc normalement jamais se déclencher, mais
+                # en mode séquentiel/combiné on ne veut sous aucun prétexte
+                # qu'un module qui plante empêche les suivants de s'exécuter.
+                print(f"[-] Le module '{label}' a échoué de façon inattendue : {e}")
+                print("    Passage au module suivant (le cas échéant).")
+
+        if any_success:
+            print(f"\n[✔] Évaluation terminée. Données agrégées dans : {CSV_FILE}")
+        else:
+            print("\n[!] Aucun module n'a produit de résultat exploitable. Consultez les erreurs ci-dessus.")
+            sys.exit(1)
+
+    except SystemExit:
+        raise
+    except KeyboardInterrupt:
+        # Filet de sécurité : ne devrait plus se produire (le signal SIGINT
+        # est intercepté plus haut), mais on préfère un message propre à une
+        # trace Python si jamais ce chemin est atteint quand même.
+        _handle_termination_signal(signal.SIGINT, None)
+    except Exception as e:
+        print(f"\n[!] ERREUR INATTENDUE ET NON GÉRÉE : {e}")
+        print("    Le hook XDP (si attaché) a été détaché par le mécanisme de nettoyage.")
         sys.exit(1)
-    chosen_profile = profile_map[traffic_choice]
-
-    print("\nÉtape 2 : Sélectionnez la protection eBPF à évaluer :")
-    print("  1) Firewall isolé (firewall.o)")
-    print("  2) DPI isolé (dpi.o)")
-    print("  3) Rate Limiter isolé (rate_limiter.o)")
-    print("  4) Mode SÉQUENTIEL (1, puis 2, puis 3)")
-    print("  5) Mode COMBINÉ GLOBAL (Pile complète combined.o)")
-
-    mode_choice = input("Votre choix (1-5) : ").strip()
-
-    # NOTEZ LES EXTENSIONS .o ICI !
-    targets = {
-        "1": [("firewall.o", "xdp_firewall", configure_firewall_maps, "firewall")],
-        "2": [("dpi.o", "xdp_dpi", configure_dpi_maps, "dpi")],
-        "3": [("rate_limiter.o", "xdp_rate_limiter", configure_rate_limiter_maps, "rate_limiter")],
-        "4": [
-            ("firewall.o", "xdp_firewall", configure_firewall_maps, "firewall"),
-            ("dpi.o", "xdp_dpi", configure_dpi_maps, "dpi"),
-            ("rate_limiter.o", "xdp_rate_limiter", configure_rate_limiter_maps, "rate_limiter")
-        ],
-        "5": [("combined.o", "xdp_combined_stack",
-               lambda loader: [configure_firewall_maps(loader), configure_dpi_maps(loader), configure_rate_limiter_maps(loader)],
-               "combined")]
-    }
-
-    if mode_choice not in targets:
-        print("[!] Choix de module invalide.")
-        sys.exit(1)
-
-    for o_file_name, func, config_fn, label in targets[mode_choice]:
-        run_benchmark_cycle(o_file_name, func, config_fn, label, chosen_profile)
-
-    print(f"\n[✔] Évaluation terminée avec succès. Données agrégées dans : {CSV_FILE}")

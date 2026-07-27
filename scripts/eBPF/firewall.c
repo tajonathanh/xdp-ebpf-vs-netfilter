@@ -89,6 +89,8 @@ int xdp_firewall(struct xdp_md *ctx) {
     ip_proto = parse_iphdr(&nh, data_end, &iph);
     if (ip_proto < 0) return XDP_PASS;
 
+    if (!peer_filter_pass(iph)) return XDP_PASS;
+
     __u32 icmp_key = CFG_ALLOW_ICMP;
     __u32 http_key = CFG_PROTECT_HTTP;
     __u32 *allow_icmp = bpf_map_lookup_elem(&config, &icmp_key);
