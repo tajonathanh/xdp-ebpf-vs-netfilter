@@ -3,6 +3,9 @@ import json
 import os
 import re
 import subprocess
+import sys
+import signal
+import atexit
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -390,41 +393,94 @@ def cleanup():
     print("[dpi_v1] Nettoyage OK")
 
 
-if __name__ == "__main__":
-    _check_sudo()
-    clean_previous_results()
-    environment = _capture_environment()
-    setup()
-    cpu_before = _read_proc_stat()
-    try:
-        results = test()
-    finally:
-        cpu_after = _read_proc_stat()
-        cleanup()
-    results["cpu"] = _cpu_deltas(cpu_before, cpu_after)
-    results["environment"] = environment
-    RESULTS_FILE.write_text(json.dumps(results, indent=2), encoding="utf-8")
-    print(f"[dpi_v1] Résultats sauvegardés dans {RESULTS_FILE}")
+# ==========================================
+# NETTOYAGE GARANTI : Ctrl+C, SIGTERM, ou toute
+# sortie inattendue ne doivent jamais laisser les
+# règles iptables de la DPI en place.
+# ==========================================
+_cleanup_done = False
 
-    csv_row = {
-        "stack": results["stack"],
-        "module": "dpi_v1",
-        "target": results["target"],
-        "traffic_profile": results["traffic_profile"],
-        "repeats": results["repeats"],
-        "concurrent_users": results["concurrent_users"],
-        "http_success_rate": results["http_success_rate"],
-        "detected_count": results["detected_count"],
-        "kernel_log_count": results["kernel_log_count"],
-        "https_bypass_ran": results["https_bypass_demo"].get("ran"),
-        "cpu_softirq_pct": results["cpu"].get("softirq_pct"),
-        "cpu_context_switches": results["cpu"].get("context_switches"),
-        "kernel": environment.get("kernel"),
-    }
-    file_exists = CSV_FILE.exists()
-    with CSV_FILE.open("a", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=list(csv_row.keys()))
-        if not file_exists:
-            writer.writeheader()
-        writer.writerow(csv_row)
-    print(f"[dpi_v1] CSV mis à jour : {CSV_FILE}")
+
+def _safe_cleanup():
+    global _cleanup_done
+    if _cleanup_done:
+        return
+    _cleanup_done = True
+    try:
+        cleanup()
+    except Exception as e:
+        print(f"[dpi_v1] ATTENTION : échec du nettoyage automatique ({e}).")
+        print("    Vérifiez manuellement avec : sudo iptables -F INPUT")
+
+
+def _handle_termination_signal(signum, frame):
+    try:
+        name = signal.Signals(signum).name
+    except ValueError:
+        name = str(signum)
+    print(f"\n[dpi_v1] Signal {name} reçu — nettoyage et arrêt en cours...")
+    _safe_cleanup()
+    sys.exit(130 if signum == signal.SIGINT else 143)
+
+
+signal.signal(signal.SIGINT, _handle_termination_signal)
+signal.signal(signal.SIGTERM, _handle_termination_signal)
+atexit.register(_safe_cleanup)
+
+
+if __name__ == "__main__":
+    try:
+        _check_sudo()
+        clean_previous_results()
+        environment = _capture_environment()
+        setup()
+        cpu_before = _read_proc_stat()
+        try:
+            results = test()
+        finally:
+            cpu_after = _read_proc_stat()
+            _safe_cleanup()
+        results["cpu"] = _cpu_deltas(cpu_before, cpu_after)
+        results["environment"] = environment
+
+        try:
+            RESULTS_FILE.write_text(json.dumps(results, indent=2), encoding="utf-8")
+            print(f"[dpi_v1] Résultats sauvegardés dans {RESULTS_FILE}")
+        except OSError as e:
+            print(f"[dpi_v1] ATTENTION : échec de l'écriture du JSON de résultats ({e}).")
+
+        csv_row = {
+            "stack": results["stack"],
+            "module": "dpi_v1",
+            "target": results["target"],
+            "traffic_profile": results["traffic_profile"],
+            "repeats": results["repeats"],
+            "concurrent_users": results["concurrent_users"],
+            "http_success_rate": results["http_success_rate"],
+            "detected_count": results["detected_count"],
+            "kernel_log_count": results["kernel_log_count"],
+            "https_bypass_ran": results["https_bypass_demo"].get("ran"),
+            "cpu_softirq_pct": results["cpu"].get("softirq_pct"),
+            "cpu_context_switches": results["cpu"].get("context_switches"),
+            "kernel": environment.get("kernel"),
+        }
+        try:
+            file_exists = CSV_FILE.exists()
+            with CSV_FILE.open("a", newline="", encoding="utf-8") as fh:
+                writer = csv.DictWriter(fh, fieldnames=list(csv_row.keys()))
+                if not file_exists:
+                    writer.writeheader()
+                writer.writerow(csv_row)
+            print(f"[dpi_v1] CSV mis à jour : {CSV_FILE}")
+        except OSError as e:
+            print(f"[dpi_v1] ATTENTION : échec de l'écriture du CSV ({e}). Ligne concernée :")
+            print(f"    {json.dumps(csv_row)}")
+
+    except SystemExit:
+        raise
+    except KeyboardInterrupt:
+        _handle_termination_signal(signal.SIGINT, None)
+    except Exception as e:
+        print(f"\n[dpi_v1] ERREUR INATTENDUE ET NON GÉRÉE : {e}")
+        print("    Les règles iptables de la DPI ont été nettoyées par le mécanisme de nettoyage.")
+        sys.exit(1)

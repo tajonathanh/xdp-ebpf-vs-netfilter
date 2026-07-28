@@ -4,6 +4,8 @@ import os
 import re
 import subprocess
 import shutil
+import sys
+import atexit
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -400,49 +402,109 @@ def cleanup():
     print("[firewall_v1] Nettoyage OK")
 
 
-if __name__ == "__main__":
-    _check_sudo()
-    clean_previous_results()
-    environment = _capture_environment()
-    setup()
-    cpu_before = _read_proc_stat()
-    try:
-        results = test()
-    finally:
-        cpu_after = _read_proc_stat()
-        cleanup()
-    results["cpu"] = _cpu_deltas(cpu_before, cpu_after)
-    results["environment"] = environment
-    RESULTS_FILE.write_text(json.dumps(results, indent=2), encoding="utf-8")
-    print(f"[firewall_v1] Résultats sauvegardés dans {RESULTS_FILE}")
+# ==========================================
+# NETTOYAGE GARANTI : Ctrl+C, SIGTERM, ou toute
+# sortie inattendue ne doivent JAMAIS laisser la
+# politique INPUT en DROP-par-défaut.
+# ==========================================
+# setup() applique la politique DROP + les règles ACCEPT/BLOCK avant même
+# d'entrer dans le bloc try/finally de __main__ (voir plus bas) : un
+# Ctrl+C reçu pendant setup() lui-même contournerait donc un simple
+# try/finally classique. Un gestionnaire de signal global couvre ce cas,
+# en plus de celui d'une interruption pendant test().
+_cleanup_done = False
 
-    # CSV export: one flat row per run, using Python's csv module (handles
-    # quoting/escaping correctly) instead of manual string formatting, so
-    # the file opens cleanly in Excel/pandas even if a value ever contains
-    # a comma. Columns are intentionally named/ordered the same way across
-    # all 4 test modules (see parameters.md) so the CSVs can be
-    # concatenated directly for analysis.
-    csv_row = {
-        "stack": results["stack"],
-        "module": "firewall_v1",
-        "target": results["target"],
-        "traffic_profile": results["traffic_profile"],
-        "repeats": results["repeats"],
-        "concurrent_users": results["concurrent_users"],
-        "interface": results["interface"],
-        "ping_latency_ms": results["ping_latency_ms"],
-        "ping_loss_pct_avg": results["ping_loss_pct_avg"],
-        "allowed_port_80_ratio": results["allowed_port_80_ratio"],
-        "blocked_port_23_ratio": results["blocked_port_23_ratio"],
-        "pps_flood_pps": results["pps_flood"].get("pps"),
-        "cpu_softirq_pct": results["cpu"].get("softirq_pct"),
-        "cpu_context_switches": results["cpu"].get("context_switches"),
-        "kernel": environment.get("kernel"),
-    }
-    file_exists = CSV_FILE.exists()
-    with CSV_FILE.open("a", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=list(csv_row.keys()))
-        if not file_exists:
-            writer.writeheader()
-        writer.writerow(csv_row)
+
+def _safe_cleanup():
+    global _cleanup_done
+    if _cleanup_done:
+        return
+    _cleanup_done = True
+    try:
+        cleanup()
+    except Exception as e:
+        print(f"[firewall_v1] ATTENTION : échec du nettoyage automatique ({e}).")
+        print("    Vérifiez manuellement avec : sudo iptables -F INPUT && sudo iptables -P INPUT ACCEPT")
+
+
+def _handle_termination_signal(signum, frame):
+    try:
+        name = signal.Signals(signum).name
+    except ValueError:
+        name = str(signum)
+    print(f"\n[firewall_v1] Signal {name} reçu — nettoyage et arrêt en cours...")
+    _safe_cleanup()
+    sys.exit(130 if signum == signal.SIGINT else 143)
+
+
+signal.signal(signal.SIGINT, _handle_termination_signal)
+signal.signal(signal.SIGTERM, _handle_termination_signal)
+atexit.register(_safe_cleanup)
+
+
+if __name__ == "__main__":
+    try:
+        _check_sudo()
+        clean_previous_results()
+        environment = _capture_environment()
+        setup()
+        cpu_before = _read_proc_stat()
+        try:
+            results = test()
+        finally:
+            cpu_after = _read_proc_stat()
+            _safe_cleanup()
+        results["cpu"] = _cpu_deltas(cpu_before, cpu_after)
+        results["environment"] = environment
+
+        try:
+            RESULTS_FILE.write_text(json.dumps(results, indent=2), encoding="utf-8")
+            print(f"[firewall_v1] Résultats sauvegardés dans {RESULTS_FILE}")
+        except OSError as e:
+            print(f"[firewall_v1] ATTENTION : échec de l'écriture du JSON de résultats ({e}).")
+
+        # CSV export: one flat row per run, using Python's csv module (handles
+        # quoting/escaping correctly) instead of manual string formatting, so
+        # the file opens cleanly in Excel/pandas even if a value ever contains
+        # a comma. Columns are intentionally named/ordered the same way across
+        # all 4 test modules (see parameters.md) so the CSVs can be
+        # concatenated directly for analysis.
+        csv_row = {
+            "stack": results["stack"],
+            "module": "firewall_v1",
+            "target": results["target"],
+            "traffic_profile": results["traffic_profile"],
+            "repeats": results["repeats"],
+            "concurrent_users": results["concurrent_users"],
+            "interface": results["interface"],
+            "ping_latency_ms": results["ping_latency_ms"],
+            "ping_loss_pct_avg": results["ping_loss_pct_avg"],
+            "allowed_port_80_ratio": results["allowed_port_80_ratio"],
+            "blocked_port_23_ratio": results["blocked_port_23_ratio"],
+            "pps_flood_pps": results["pps_flood"].get("pps"),
+            "cpu_softirq_pct": results["cpu"].get("softirq_pct"),
+            "cpu_context_switches": results["cpu"].get("context_switches"),
+            "kernel": environment.get("kernel"),
+        }
+        try:
+            file_exists = CSV_FILE.exists()
+            with CSV_FILE.open("a", newline="", encoding="utf-8") as fh:
+                writer = csv.DictWriter(fh, fieldnames=list(csv_row.keys()))
+                if not file_exists:
+                    writer.writeheader()
+                writer.writerow(csv_row)
+        except OSError as e:
+            print(f"[firewall_v1] ATTENTION : échec de l'écriture du CSV ({e}). Ligne concernée :")
+            print(f"    {json.dumps(csv_row)}")
+
+    except SystemExit:
+        raise
+    except KeyboardInterrupt:
+        # Filet de sécurité : ne devrait plus se produire (SIGINT est déjà
+        # intercepté par le gestionnaire de signal installé plus haut).
+        _handle_termination_signal(signal.SIGINT, None)
+    except Exception as e:
+        print(f"\n[firewall_v1] ERREUR INATTENDUE ET NON GÉRÉE : {e}")
+        print("    La politique iptables a été restaurée par le mécanisme de nettoyage.")
+        sys.exit(1)
     print(f"[firewall_v1] CSV mis à jour : {CSV_FILE}")

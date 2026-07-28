@@ -6,6 +6,8 @@ import re
 import subprocess
 import shutil
 import sys
+import signal
+import atexit
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -308,13 +310,56 @@ def _fetch_iptables_hit_counts() -> dict:
 
 
 def _reset_network_state():
+    """Remet iptables/ufw/tc dans un état neutre.
+
+    Doit être totalement incapable de lever une exception : cette fonction
+    est maintenant aussi appelée depuis le gestionnaire de signal global et
+    depuis atexit (voir plus bas), donc une erreur ici ne doit jamais
+    empêcher les commandes de nettoyage suivantes de s'exécuter.
+    """
     reset_cmds = [
         ["sudo", "iptables", "-F"],
         ["sudo", "ufw", "--force", "reset"],
         ["sudo", "tc", "qdisc", "del", "dev", os.environ.get("INTERFACE", "enp0s8"), "root"],
     ]
     for cmd in reset_cmds:
-        subprocess.run(cmd, capture_output=True)
+        try:
+            subprocess.run(cmd, capture_output=True, timeout=15)
+        except (subprocess.TimeoutExpired, OSError) as e:
+            print(f"[main_v1] Avertissement : échec de nettoyage sur '{' '.join(cmd)}' ({e})")
+
+
+# ==========================================
+# NETTOYAGE GARANTI : Ctrl+C, SIGTERM, ou toute
+# sortie inattendue ne doivent jamais laisser
+# iptables/ufw/tc dans un état modifié par le test.
+# ==========================================
+_cleanup_done = False
+
+
+def _safe_cleanup():
+    global _cleanup_done
+    if _cleanup_done:
+        return
+    _cleanup_done = True
+    print("\n[main_v1] Nettoyage réseau (iptables/ufw/tc) en cours...")
+    _reset_network_state()
+    print("[main_v1] Nettoyage OK")
+
+
+def _handle_termination_signal(signum, frame):
+    try:
+        name = signal.Signals(signum).name
+    except ValueError:
+        name = str(signum)
+    print(f"\n[main_v1] Signal {name} reçu — nettoyage et arrêt en cours...")
+    _safe_cleanup()
+    sys.exit(130 if signum == signal.SIGINT else 143)
+
+
+signal.signal(signal.SIGINT, _handle_termination_signal)
+signal.signal(signal.SIGTERM, _handle_termination_signal)
+atexit.register(_safe_cleanup)
 
 
 def _build_traffic_plan(profile: str, choice: str):
@@ -389,166 +434,168 @@ def run_combined_mode():
     print("\n=== Mode combiné : firewall + DPI + rate limiter ===")
     _reset_network_state()
 
-    _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", "22", "-j", "ACCEPT"])
-    _run(["sudo", "ufw", "allow", "22/tcp"])
-    _run(["sudo", "iptables", "-A", "INPUT", "-p", "udp", "--dport", "53", "-j", "LOG", "--log-prefix", "DNS_PACKET: "])
-    _run(["sudo", "iptables", "-A", "INPUT", "-p", "udp", "--dport", "53", "-j", "ACCEPT"])
-    _run(["sudo", "ufw", "allow", "53/udp"])
-    _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT), "-j", "LOG", "--log-prefix", "HTTP_PACKET: "])
-    # NOTE: DPI signature/DROP rules must be inserted BEFORE the generic
-    # HTTP ACCEPT rule. iptables evaluates rules in order and stops at the
-    # first match, so a prior unconditional ACCEPT on dport 80 made the
-    # DPI DROP rules unreachable dead code. Use the same attack signatures
-    # as dpi_v1.py (instead of "GET /", which matches virtually every
-    # legitimate request and never dropped anything), so combined-mode
-    # detection is comparable to the standalone DPI test.
-    for sig in ("malicious_payload_test", "sqlmap", "union select"):
-        _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT),
-              "-m", "string", "--string", sig, "--algo", "bm", "--to", "256",
-              "-j", "LOG", "--log-prefix", "DPI_HTTP_SIG: "])
-        _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT),
-              "-m", "string", "--string", sig, "--algo", "bm", "--to", "256",
-              "-j", "DROP"])
-    _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT), "-j", "ACCEPT"])
-    _run(["sudo", "ufw", "allow", f"{HTTP_PORT}/tcp"])
-    _run(["sudo", "tc", "qdisc", "add", "dev", os.environ.get("INTERFACE", "enp0s8"), "root", "handle", "1:", "htb", "default", "30"])
-    _run(["sudo", "tc", "class", "add", "dev", os.environ.get("INTERFACE", "enp0s8"), "parent", "1:", "classid", "1:1", "htb", "rate", "1mbit"])
-    # NOTE: throughput is measured with iperf3 on IPERF_PORT below, so the
-    # tc filter must match that port. Filtering on HTTP_PORT here meant the
-    # reported throughput_mbps was never actually throttled.
-    _run([
-        "sudo", "tc", "filter", "add", "dev", os.environ.get("INTERFACE", "enp0s8"), "protocol", "ip", "parent", "1:0", "prio", "1", "u32",
-        "match", "ip", "dport", str(IPERF_PORT), "0xffff", "flowid", "1:1"
-    ])
-
-    time.sleep(2)
-    print("\n=== Choisis le type de trafic à simuler ===")
-    print("1. Normal")
-    print("2. Saturé")
-    print("3. Malveillant")
-    print("4. Combiné")
-    choice = input("Select (1-4): ").strip() or "4"
-
-    traffic_plan = _build_traffic_plan(TRAFFIC_PROFILE, choice)
-    cpu_before = _read_proc_stat()
-    _run_traffic_plan(traffic_plan, concurrent_users=CONCURRENT_USERS)
-
     try:
-        ping = subprocess.run(["ping", "-c", "3", SERVER_IP], capture_output=True, text=True, timeout=15)
-    except subprocess.TimeoutExpired:
-        print("[main_v1] ATTENTION : ping a expiré")
-        ping = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="timeout")
-    http = _run_curl_latency(f"http://{SERVER_IP}:{HTTP_PORT}/")
-    try:
-        iperf = subprocess.run(["iperf3", "-c", SERVER_IP, "-p", str(IPERF_PORT), "-t", "5", "-J"], capture_output=True, text=True, timeout=20)
-    except subprocess.TimeoutExpired:
-        print("[main_v1] ATTENTION : iperf3 a expiré")
-        iperf = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="timeout")
-    pps_probe = _run_pps_probe(SERVER_IP, IPERF_PORT, duration=3)
-    https_bypass_demo = _run_https_bypass_demo(SERVER_IP, HTTPS_PORT)
-    cpu_after = _read_proc_stat()
-    # NOTE: avoid shell=True with a piped shell string (see dpi_v1.py for
-    # the same fix) -- run dmesg directly and filter in Python instead.
-    try:
-        dmesg = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=10)
-        dmesg_lines = dmesg.stdout.splitlines()
-    except (subprocess.TimeoutExpired, FileNotFoundError):
-        dmesg_lines = []
-    matching_log_lines = [
-        line for line in dmesg_lines
-        if "[HTTP_PACKET" in line or "[DNS_PACKET" in line or "DPI_HTTP_SIG" in line
-    ][-20:]
+        _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", "22", "-j", "ACCEPT"])
+        _run(["sudo", "ufw", "allow", "22/tcp"])
+        _run(["sudo", "iptables", "-A", "INPUT", "-p", "udp", "--dport", "53", "-j", "LOG", "--log-prefix", "DNS_PACKET: "])
+        _run(["sudo", "iptables", "-A", "INPUT", "-p", "udp", "--dport", "53", "-j", "ACCEPT"])
+        _run(["sudo", "ufw", "allow", "53/udp"])
+        _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT), "-j", "LOG", "--log-prefix", "HTTP_PACKET: "])
+        # NOTE: DPI signature/DROP rules must be inserted BEFORE the generic
+        # HTTP ACCEPT rule. iptables evaluates rules in order and stops at the
+        # first match, so a prior unconditional ACCEPT on dport 80 made the
+        # DPI DROP rules unreachable dead code. Use the same attack signatures
+        # as dpi_v1.py (instead of "GET /", which matches virtually every
+        # legitimate request and never dropped anything), so combined-mode
+        # detection is comparable to the standalone DPI test.
+        for sig in ("malicious_payload_test", "sqlmap", "union select"):
+            _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT),
+                  "-m", "string", "--string", sig, "--algo", "bm", "--to", "256",
+                  "-j", "LOG", "--log-prefix", "DPI_HTTP_SIG: "])
+            _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT),
+                  "-m", "string", "--string", sig, "--algo", "bm", "--to", "256",
+                  "-j", "DROP"])
+        _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT), "-j", "ACCEPT"])
+        _run(["sudo", "ufw", "allow", f"{HTTP_PORT}/tcp"])
+        _run(["sudo", "tc", "qdisc", "add", "dev", os.environ.get("INTERFACE", "enp0s8"), "root", "handle", "1:", "htb", "default", "30"])
+        _run(["sudo", "tc", "class", "add", "dev", os.environ.get("INTERFACE", "enp0s8"), "parent", "1:", "classid", "1:1", "htb", "rate", "1mbit"])
+        # NOTE: throughput is measured with iperf3 on IPERF_PORT below, so the
+        # tc filter must match that port. Filtering on HTTP_PORT here meant the
+        # reported throughput_mbps was never actually throttled.
+        _run([
+            "sudo", "tc", "filter", "add", "dev", os.environ.get("INTERFACE", "enp0s8"), "protocol", "ip", "parent", "1:0", "prio", "1", "u32",
+            "match", "ip", "dport", str(IPERF_PORT), "0xffff", "flowid", "1:1"
+        ])
 
-    ping_stats = _parse_ping_stats(ping.stdout)
-    http_summary = "OK" if http["http_code"] == 200 else f"FAIL ({http['returncode']})"
-    iperf_stats = _parse_iperf_json(iperf.stdout)
-    iptables_hits = _fetch_iptables_hit_counts()
-    cpu_stats = _cpu_deltas(cpu_before, cpu_after)
-    log_lines = matching_log_lines
+        time.sleep(2)
+        print("\n=== Choisis le type de trafic à simuler ===")
+        print("1. Normal")
+        print("2. Saturé")
+        print("3. Malveillant")
+        print("4. Combiné")
+        choice = input("Select (1-4): ").strip() or "4"
 
-    report = {
-        "stack": STACK,
-        "timestamp": datetime.datetime.now().isoformat(),
-        "target": SERVER_IP,
-        "interface": os.environ.get("INTERFACE", "enp0s8"),
-        "traffic_choice": choice,
-        "traffic_label": _traffic_label(choice),
-        "traffic_profile": TRAFFIC_PROFILE,
-        "concurrent_users": CONCURRENT_USERS,
-        "controls": {"firewall": "active", "dpi": "active", "rate_limiter": "1mbit"},
-        "metrics": {
-            "ping_avg_ms": ping_stats.get("rtt_avg_ms"),
-            "ping_loss_pct": ping_stats.get("packet_loss_pct"),
-            "http_status": http_summary,
-            "http_code": http.get("http_code"),
-            "http_time_total_s": http.get("time_total_s"),
-            "throughput_mbps": iperf_stats.get("mbps"),
-            "throughput_retransmits": iperf_stats.get("retransmits"),
-            "throughput_lost_packets": iperf_stats.get("lost_packets"),
-            "pps_probe": pps_probe,
-            "kernel_log_count": len(log_lines),
-            "iptables_hits": iptables_hits,
-            "cpu": cpu_stats,
-            "https_bypass_demo": https_bypass_demo,
-        },
-        "environment": _capture_environment(),
-    }
-    out_file = RESULTS_DIR / f"combined_{TRAFFIC_PROFILE}.json"
-    out_file.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        traffic_plan = _build_traffic_plan(TRAFFIC_PROFILE, choice)
+        cpu_before = _read_proc_stat()
+        _run_traffic_plan(traffic_plan, concurrent_users=CONCURRENT_USERS)
 
-    # CSV export: one flat row per run, same column-naming convention as
-    # firewall_v1.py / dpi_v1.py / rate_limiter_v1.py (see parameters.md),
-    # so all 4 modules' CSVs can be concatenated for analysis in
-    # Excel/pandas without renaming columns first.
-    csv_file = RESULTS_DIR / f"combined_{TRAFFIC_PROFILE}.csv"
-    csv_row = {
-        "stack": report["stack"],
-        "module": "main_v1_combined",
-        "target": report["target"],
-        "traffic_profile": report["traffic_profile"],
-        "concurrent_users": report["concurrent_users"],
-        "interface": report["interface"],
-        "ping_avg_ms": report["metrics"]["ping_avg_ms"],
-        "ping_loss_pct": report["metrics"]["ping_loss_pct"],
-        "http_status": report["metrics"]["http_status"],
-        "throughput_mbps": report["metrics"]["throughput_mbps"],
-        "pps_probe_pps": pps_probe.get("pps"),
-        "kernel_log_count": report["metrics"]["kernel_log_count"],
-        "https_bypass_ran": https_bypass_demo.get("ran"),
-        "cpu_softirq_pct": cpu_stats.get("softirq_pct"),
-        "cpu_context_switches": cpu_stats.get("context_switches"),
-        "kernel": report["environment"].get("kernel"),
-    }
-    file_exists = csv_file.exists()
-    with csv_file.open("a", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=list(csv_row.keys()))
-        if not file_exists:
-            writer.writeheader()
-        writer.writerow(csv_row)
-    print(f"[main_v1] CSV combiné mis à jour : {csv_file}")
+        try:
+            ping = subprocess.run(["ping", "-c", "3", SERVER_IP], capture_output=True, text=True, timeout=15)
+        except subprocess.TimeoutExpired:
+            print("[main_v1] ATTENTION : ping a expiré")
+            ping = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="timeout")
+        http = _run_curl_latency(f"http://{SERVER_IP}:{HTTP_PORT}/")
+        try:
+            iperf = subprocess.run(["iperf3", "-c", SERVER_IP, "-p", str(IPERF_PORT), "-t", "5", "-J"], capture_output=True, text=True, timeout=20)
+        except subprocess.TimeoutExpired:
+            print("[main_v1] ATTENTION : iperf3 a expiré")
+            iperf = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="timeout")
+        pps_probe = _run_pps_probe(SERVER_IP, IPERF_PORT, duration=3)
+        https_bypass_demo = _run_https_bypass_demo(SERVER_IP, HTTPS_PORT)
+        cpu_after = _read_proc_stat()
+        # NOTE: avoid shell=True with a piped shell string (see dpi_v1.py for
+        # the same fix) -- run dmesg directly and filter in Python instead.
+        try:
+            dmesg = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=10)
+            dmesg_lines = dmesg.stdout.splitlines()
+        except (subprocess.TimeoutExpired, FileNotFoundError):
+            dmesg_lines = []
+        matching_log_lines = [
+            line for line in dmesg_lines
+            if "[HTTP_PACKET" in line or "[DNS_PACKET" in line or "DPI_HTTP_SIG" in line
+        ][-20:]
 
-    print("\n=== Résumé des résultats combinés ===")
-    print(f"Traffic profile : {TRAFFIC_PROFILE}")
-    print(f"Traffic choice  : {choice} ({_traffic_label(choice)})")
-    print(f"Concurrent users: {CONCURRENT_USERS}")
-    print(f"Firewall        : enabled")
-    print(f"DPI             : enabled")
-    print(f"Rate limiter    : 1mbit")
-    print(f"Ping average    : {ping_stats.get('rtt_avg_ms', 'unknown')} ms")
-    print(f"Ping packet loss: {ping_stats.get('packet_loss_pct', 'unknown')} %")
-    print(f"HTTP result     : {http_summary}")
-    print(f"HTTP latency    : {http.get('time_total_s', 'unknown')} s")
-    print(f"Throughput      : {iperf_stats.get('mbps', 'unknown')} Mbps")
-    print(f"Throughput retransmits: {iperf_stats.get('retransmits', 'unknown')}")
-    print(f"Kernel logs     : {len(log_lines)} matching lines")
-    print(f"iptables hits   : {iptables_hits}")
-    print(f"pps (UDP probe) : {pps_probe.get('pps', 'unknown')}")
-    print(f"HTTPS bypass demo: {'ran' if https_bypass_demo.get('ran') else 'skipped (' + str(https_bypass_demo.get('reason')) + ')'}")
-    print(f"CPU softirq %   : {cpu_stats.get('softirq_pct', 'unknown')}")
-    print(f"Context switches: {cpu_stats.get('context_switches', 'unknown')}")
-    print(f"Report file     : {out_file}\n")
+        ping_stats = _parse_ping_stats(ping.stdout)
+        http_summary = "OK" if http["http_code"] == 200 else f"FAIL ({http['returncode']})"
+        iperf_stats = _parse_iperf_json(iperf.stdout)
+        iptables_hits = _fetch_iptables_hit_counts()
+        cpu_stats = _cpu_deltas(cpu_before, cpu_after)
+        log_lines = matching_log_lines
 
-    _reset_network_state()
+        report = {
+            "stack": STACK,
+            "timestamp": datetime.datetime.now().isoformat(),
+            "target": SERVER_IP,
+            "interface": os.environ.get("INTERFACE", "enp0s8"),
+            "traffic_choice": choice,
+            "traffic_label": _traffic_label(choice),
+            "traffic_profile": TRAFFIC_PROFILE,
+            "concurrent_users": CONCURRENT_USERS,
+            "controls": {"firewall": "active", "dpi": "active", "rate_limiter": "1mbit"},
+            "metrics": {
+                "ping_avg_ms": ping_stats.get("rtt_avg_ms"),
+                "ping_loss_pct": ping_stats.get("packet_loss_pct"),
+                "http_status": http_summary,
+                "http_code": http.get("http_code"),
+                "http_time_total_s": http.get("time_total_s"),
+                "throughput_mbps": iperf_stats.get("mbps"),
+                "throughput_retransmits": iperf_stats.get("retransmits"),
+                "throughput_lost_packets": iperf_stats.get("lost_packets"),
+                "pps_probe": pps_probe,
+                "kernel_log_count": len(log_lines),
+                "iptables_hits": iptables_hits,
+                "cpu": cpu_stats,
+                "https_bypass_demo": https_bypass_demo,
+            },
+            "environment": _capture_environment(),
+        }
+        out_file = RESULTS_DIR / f"combined_{TRAFFIC_PROFILE}.json"
+        out_file.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+        # CSV export: one flat row per run, same column-naming convention as
+        # firewall_v1.py / dpi_v1.py / rate_limiter_v1.py (see parameters.md),
+        # so all 4 modules' CSVs can be concatenated for analysis in
+        # Excel/pandas without renaming columns first.
+        csv_file = RESULTS_DIR / f"combined_{TRAFFIC_PROFILE}.csv"
+        csv_row = {
+            "stack": report["stack"],
+            "module": "main_v1_combined",
+            "target": report["target"],
+            "traffic_profile": report["traffic_profile"],
+            "concurrent_users": report["concurrent_users"],
+            "interface": report["interface"],
+            "ping_avg_ms": report["metrics"]["ping_avg_ms"],
+            "ping_loss_pct": report["metrics"]["ping_loss_pct"],
+            "http_status": report["metrics"]["http_status"],
+            "throughput_mbps": report["metrics"]["throughput_mbps"],
+            "pps_probe_pps": pps_probe.get("pps"),
+            "kernel_log_count": report["metrics"]["kernel_log_count"],
+            "https_bypass_ran": https_bypass_demo.get("ran"),
+            "cpu_softirq_pct": cpu_stats.get("softirq_pct"),
+            "cpu_context_switches": cpu_stats.get("context_switches"),
+            "kernel": report["environment"].get("kernel"),
+        }
+        file_exists = csv_file.exists()
+        with csv_file.open("a", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(csv_row.keys()))
+            if not file_exists:
+                writer.writeheader()
+            writer.writerow(csv_row)
+        print(f"[main_v1] CSV combiné mis à jour : {csv_file}")
+
+        print("\n=== Résumé des résultats combinés ===")
+        print(f"Traffic profile : {TRAFFIC_PROFILE}")
+        print(f"Traffic choice  : {choice} ({_traffic_label(choice)})")
+        print(f"Concurrent users: {CONCURRENT_USERS}")
+        print(f"Firewall        : enabled")
+        print(f"DPI             : enabled")
+        print(f"Rate limiter    : 1mbit")
+        print(f"Ping average    : {ping_stats.get('rtt_avg_ms', 'unknown')} ms")
+        print(f"Ping packet loss: {ping_stats.get('packet_loss_pct', 'unknown')} %")
+        print(f"HTTP result     : {http_summary}")
+        print(f"HTTP latency    : {http.get('time_total_s', 'unknown')} s")
+        print(f"Throughput      : {iperf_stats.get('mbps', 'unknown')} Mbps")
+        print(f"Throughput retransmits: {iperf_stats.get('retransmits', 'unknown')}")
+        print(f"Kernel logs     : {len(log_lines)} matching lines")
+        print(f"iptables hits   : {iptables_hits}")
+        print(f"pps (UDP probe) : {pps_probe.get('pps', 'unknown')}")
+        print(f"HTTPS bypass demo: {'ran' if https_bypass_demo.get('ran') else 'skipped (' + str(https_bypass_demo.get('reason')) + ')'}")
+        print(f"CPU softirq %   : {cpu_stats.get('softirq_pct', 'unknown')}")
+        print(f"Context switches: {cpu_stats.get('context_switches', 'unknown')}")
+        print(f"Report file     : {out_file}\n")
+
+    finally:
+        _safe_cleanup()
     return 0
 
 
@@ -568,107 +615,142 @@ def get_mode():
 
 def check():
     ok = True
-    r = subprocess.run(["ping", "-c", "1", "-W", "2", SERVER_IP], capture_output=True)
+    try:
+        r = subprocess.run(["ping", "-c", "1", "-W", "2", SERVER_IP], capture_output=True, timeout=10)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        print(f"[main_v1] Ping vers {SERVER_IP} a échoué/expiré ({e})")
+        r = subprocess.CompletedProcess(args=[], returncode=1)
     print(f"Ping {SERVER_IP}         : {'OK' if r.returncode == 0 else 'ECHEC'}")
     if r.returncode != 0:
         ok = False
 
-    r = subprocess.run(["nc", "-z", "-w", "2", SERVER_IP, IPERF_PORT], capture_output=True)
+    try:
+        r = subprocess.run(["nc", "-z", "-w", "2", SERVER_IP, IPERF_PORT], capture_output=True, timeout=10)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        print(f"[main_v1] Sonde du port iperf3 échouée/expirée ({e})")
+        r = subprocess.CompletedProcess(args=[], returncode=1)
     print(f"iperf3 :{IPERF_PORT}          : {'OK' if r.returncode == 0 else f'ECHEC (lancer sur {SERVER_IP} : iperf3 -s -p {IPERF_PORT})'}")
     if r.returncode != 0:
         ok = False
 
-    r = subprocess.run(["nc", "-z", "-w", "2", SERVER_IP, HTTP_PORT], capture_output=True)
+    try:
+        r = subprocess.run(["nc", "-z", "-w", "2", SERVER_IP, HTTP_PORT], capture_output=True, timeout=10)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        print(f"[main_v1] Sonde du port HTTP échouée/expirée ({e})")
+        r = subprocess.CompletedProcess(args=[], returncode=1)
     print(f"HTTP   :{HTTP_PORT}           : {'OK' if r.returncode == 0 else f'ECHEC (lancer sur {SERVER_IP} : python3 -m http.server {HTTP_PORT})'}")
 
     return ok
 
 
 if __name__ == "__main__":
-    _check_sudo()
-    print(f"=== Test de connectivité vers {SERVER_IP} ===\n")
-    print(f"Profil de trafic : {TRAFFIC_PROFILE}\n")
-    if not check():
-        print("\nErreur : corriger les services manquants avant de lancer les tests.")
-        sys.exit(1)
+    try:
+        _check_sudo()
+        print(f"=== Test de connectivité vers {SERVER_IP} ===\n")
+        print(f"Profil de trafic : {TRAFFIC_PROFILE}\n")
+        if not check():
+            print("\nErreur : corriger les services manquants avant de lancer les tests.")
+            sys.exit(1)
 
-    mode = get_mode()
-    print(f"\n=== Lancement des tests v1 ({mode}) ===\n")
-    clean_results()
-    summary = {}
+        mode = get_mode()
+        print(f"\n=== Lancement des tests v1 ({mode}) ===\n")
+        clean_results()
+        summary = {}
 
-    if mode == "combined":
-        returncode = run_combined_mode()
-        summary["combined"] = {"status": "ok" if returncode == 0 else "failed", "returncode": returncode}
-        summary_file = RESULTS_DIR / "summary_combined.json"
-        summary_file.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-        print(f"\n[main_v1] Résumé combiné sauvegardé dans {summary_file}")
-        sys.exit(0)
+        if mode == "combined":
+            returncode = run_combined_mode()
+            summary["combined"] = {"status": "ok" if returncode == 0 else "failed", "returncode": returncode}
+            summary_file = RESULTS_DIR / "summary_combined.json"
+            try:
+                summary_file.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+                print(f"\n[main_v1] Résumé combiné sauvegardé dans {summary_file}")
+            except OSError as e:
+                print(f"[main_v1] ATTENTION : échec de l'écriture du résumé combiné ({e}).")
+            sys.exit(0)
 
-    for module in MODULES:
-        print(f"\n{'='*40}\n{module.upper()}\n{'='*40}")
-        _reset_network_state()
-        REPEATS = os.environ.get("REPEATS", "3")
-        env = {**os.environ, "SERVER_IP": SERVER_IP,
-               "IPERF_PORT": IPERF_PORT, "HTTP_PORT": HTTP_PORT,
-               "TRAFFIC_PROFILE": TRAFFIC_PROFILE, "REPEATS": REPEATS}
-        command = ["sudo", "env"]
-        for key, value in env.items():
-            command.append(f"{key}={value}")
-        command.extend(["python3", f"{module}.py"])
-        try:
-            r = subprocess.run(command)
-        finally:
-            _reset_network_state()
-        result_file = RESULTS_DIR / f"{module}_{TRAFFIC_PROFILE}.json"
-        if result_file.exists():
-            with result_file.open(encoding="utf-8") as handle:
-                summary[module] = json.load(handle)
-            print(f"[main_v1] Résultats chargés depuis {result_file}")
-        else:
-            summary[module] = {"status": "failed", "returncode": r.returncode}
-            print(f"[main_v1] {module} a échoué (code={r.returncode}), on continue...")
-
-    summary_file = RESULTS_DIR / f"summary_{TRAFFIC_PROFILE}.json"
-    summary_file.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print(f"\n[main_v1] Résumé global sauvegardé dans {summary_file}")
-
-    # Master CSV: one row per module, common columns first (so all 3 rows
-    # line up in a spreadsheet), any module-specific metrics compacted
-    # into a single "extra_metrics_json" column so nothing is lost while
-    # keeping the file simple to open/filter/pivot in Excel or pandas.
-    master_csv = RESULTS_DIR / f"summary_{TRAFFIC_PROFILE}.csv"
-    common_keys = ["stack", "target", "traffic_profile", "repeats", "concurrent_users", "cpu"]
-    heavy_keys_to_exclude_from_extra = {
-        "http_requests", "ping_stats", "stateful_rules_sample", "capture_files",
-        "before_details", "after_details", "tc_qdisc", "json",
-    }
-    with master_csv.open("w", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=["module", "stack", "target", "traffic_profile",
-                                                 "repeats", "concurrent_users", "cpu_softirq_pct",
-                                                 "cpu_context_switches", "status", "extra_metrics_json"])
-        writer.writeheader()
         for module in MODULES:
-            data = summary.get(module, {})
-            if "stack" not in data:
-                writer.writerow({"module": module, "status": data.get("status", "unknown"),
-                                  "stack": None, "target": None, "traffic_profile": TRAFFIC_PROFILE,
-                                  "repeats": None, "concurrent_users": None,
-                                  "cpu_softirq_pct": None, "cpu_context_switches": None,
-                                  "extra_metrics_json": ""})
-                continue
-            extra = {k: v for k, v in data.items() if k not in common_keys and k not in heavy_keys_to_exclude_from_extra}
-            writer.writerow({
-                "module": module,
-                "stack": data.get("stack"),
-                "target": data.get("target"),
-                "traffic_profile": data.get("traffic_profile"),
-                "repeats": data.get("repeats"),
-                "concurrent_users": data.get("concurrent_users"),
-                "cpu_softirq_pct": (data.get("cpu") or {}).get("softirq_pct"),
-                "cpu_context_switches": (data.get("cpu") or {}).get("context_switches"),
-                "status": "ok",
-                "extra_metrics_json": json.dumps(extra, ensure_ascii=False),
-            })
-    print(f"[main_v1] CSV consolidé sauvegardé dans {master_csv}")
-    print("\n=== Tous les tests v1 terminés ===")
+            print(f"\n{'='*40}\n{module.upper()}\n{'='*40}")
+            _reset_network_state()
+            REPEATS = os.environ.get("REPEATS", "3")
+            env = {**os.environ, "SERVER_IP": SERVER_IP,
+                   "IPERF_PORT": IPERF_PORT, "HTTP_PORT": HTTP_PORT,
+                   "TRAFFIC_PROFILE": TRAFFIC_PROFILE, "REPEATS": REPEATS}
+            command = ["sudo", "env"]
+            for key, value in env.items():
+                command.append(f"{key}={value}")
+            command.extend(["python3", f"{module}.py"])
+            try:
+                r = subprocess.run(command)
+            finally:
+                _reset_network_state()
+            result_file = RESULTS_DIR / f"{module}_{TRAFFIC_PROFILE}.json"
+            if result_file.exists():
+                try:
+                    with result_file.open(encoding="utf-8") as handle:
+                        summary[module] = json.load(handle)
+                    print(f"[main_v1] Résultats chargés depuis {result_file}")
+                except (OSError, json.JSONDecodeError) as e:
+                    print(f"[main_v1] ATTENTION : résultat de '{module}' illisible ({e}), traité comme échec.")
+                    summary[module] = {"status": "failed", "returncode": r.returncode}
+            else:
+                summary[module] = {"status": "failed", "returncode": r.returncode}
+                print(f"[main_v1] {module} a échoué (code={r.returncode}), on continue...")
+
+        summary_file = RESULTS_DIR / f"summary_{TRAFFIC_PROFILE}.json"
+        try:
+            summary_file.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+            print(f"\n[main_v1] Résumé global sauvegardé dans {summary_file}")
+        except OSError as e:
+            print(f"[main_v1] ATTENTION : échec de l'écriture du résumé global ({e}).")
+
+        # Master CSV: one row per module, common columns first (so all 3 rows
+        # line up in a spreadsheet), any module-specific metrics compacted
+        # into a single "extra_metrics_json" column so nothing is lost while
+        # keeping the file simple to open/filter/pivot in Excel or pandas.
+        master_csv = RESULTS_DIR / f"summary_{TRAFFIC_PROFILE}.csv"
+        common_keys = ["stack", "target", "traffic_profile", "repeats", "concurrent_users", "cpu"]
+        heavy_keys_to_exclude_from_extra = {
+            "http_requests", "ping_stats", "stateful_rules_sample", "capture_files",
+            "before_details", "after_details", "tc_qdisc", "json",
+        }
+        try:
+          with master_csv.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=["module", "stack", "target", "traffic_profile",
+                                                     "repeats", "concurrent_users", "cpu_softirq_pct",
+                                                     "cpu_context_switches", "status", "extra_metrics_json"])
+            writer.writeheader()
+            for module in MODULES:
+                data = summary.get(module, {})
+                if "stack" not in data:
+                    writer.writerow({"module": module, "status": data.get("status", "unknown"),
+                                      "stack": None, "target": None, "traffic_profile": TRAFFIC_PROFILE,
+                                      "repeats": None, "concurrent_users": None,
+                                      "cpu_softirq_pct": None, "cpu_context_switches": None,
+                                      "extra_metrics_json": ""})
+                    continue
+                extra = {k: v for k, v in data.items() if k not in common_keys and k not in heavy_keys_to_exclude_from_extra}
+                writer.writerow({
+                    "module": module,
+                    "stack": data.get("stack"),
+                    "target": data.get("target"),
+                    "traffic_profile": data.get("traffic_profile"),
+                    "repeats": data.get("repeats"),
+                    "concurrent_users": data.get("concurrent_users"),
+                    "cpu_softirq_pct": (data.get("cpu") or {}).get("softirq_pct"),
+                    "cpu_context_switches": (data.get("cpu") or {}).get("context_switches"),
+                    "status": "ok",
+                    "extra_metrics_json": json.dumps(extra, ensure_ascii=False),
+                })
+        except OSError as e:
+            print(f"[main_v1] ATTENTION : échec de l'écriture du CSV consolidé ({e}).")
+        else:
+            print(f"[main_v1] CSV consolidé sauvegardé dans {master_csv}")
+        print("\n=== Tous les tests v1 terminés ===")
+    except SystemExit:
+        raise
+    except KeyboardInterrupt:
+        _handle_termination_signal(signal.SIGINT, None)
+    except Exception as e:
+        print(f"\n[main_v1] ERREUR INATTENDUE ET NON GÉRÉE : {e}")
+        print("    L'état réseau (iptables/ufw/tc) a été restauré par le mécanisme de nettoyage.")
+        sys.exit(1)
