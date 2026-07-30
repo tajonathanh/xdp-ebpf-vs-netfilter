@@ -205,10 +205,13 @@ def _capture_environment() -> dict:
 
 
 def clean_previous_results():
-    for path in (RESULTS_FILE, CSV_FILE):
-        if path.exists():
-            path.unlink()
-    print("[firewall_v1] Anciennes données supprimées")
+    # RESULTS_FILE is a per-run snapshot, rewritten every launch -- safe to
+    # clear so a crashed run can't leave stale data behind. CSV_FILE is
+    # append-only by design (see the "a" mode below): it accumulates one
+    # row per launch and must never be deleted here, or history is lost.
+    if RESULTS_FILE.exists():
+        RESULTS_FILE.unlink()
+    print("[firewall_v1] Ancien snapshot JSON supprimé (l'historique CSV est conservé)")
 
 
 def get_profile_settings(profile: str) -> dict:

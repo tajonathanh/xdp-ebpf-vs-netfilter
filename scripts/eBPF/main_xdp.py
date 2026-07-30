@@ -19,8 +19,11 @@ import signal
 import atexit
 import subprocess
 import shutil
+import statistics
+import re
+import datetime
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # ==========================================
 # CONFIGURATIONS ET PARAMÈTRES GENERAUX
@@ -39,7 +42,39 @@ REPEATS = int(os.environ.get("REPEATS", "3"))
 # Force la création du dossier results dans le répertoire courant (celui du script)
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-CSV_FILE = RESULTS_DIR / "master_benchmarks.csv"
+
+# Unique per-launch identifier so results from this run never overwrite a
+# previous run's files -- every launch of main_xdp.py gets its own snapshot.
+RUN_ID = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+
+# Ever-growing, append-only master CSV living in THIS script's own
+# results/ folder (never merged with main_v1.py's folder). One row per
+# test run (per module, per launch) -- this is the file to open in
+# pandas/Excel to compare runs/profiles/attach-modes over time. The
+# per-run JSON/CSV files stay as the detailed snapshot of a single run.
+MASTER_CSV = RESULTS_DIR / "master_results.csv"
+MASTER_FIELDNAMES = [
+    "run_id", "timestamp", "script", "stack", "mode", "module", "target",
+    "traffic_profile", "concurrent_users", "status", "throughput_mbps",
+    "ping_avg_ms", "ping_loss_pct", "cpu_softirq_pct", "cpu_context_switches",
+    "extra_metrics_json",
+]
+
+
+def _append_master_row(row: dict):
+    """Append one flattened row to master_results.csv (create with header
+    on first call). Safe to call every run: this file is additive only,
+    it is never truncated or rewritten."""
+    row = {**{k: None for k in MASTER_FIELDNAMES}, **row}
+    file_exists = MASTER_CSV.exists()
+    try:
+        with MASTER_CSV.open("a", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=MASTER_FIELDNAMES, extrasaction="ignore")
+            if not file_exists:
+                writer.writeheader()
+            writer.writerow(row)
+    except OSError as e:
+        print(f"[main_xdp] ATTENTION : échec de l'ajout au master CSV ({e}).")
 
 # ==========================================
 # NETTOYAGE GLOBAL : Ctrl+C, SIGTERM, ou toute
@@ -99,6 +134,42 @@ def _check_sudo():
     if os.getuid() != 0:
         print("[XDP] ERREUR : Ce script doit obligatoirement être exécuté en root (sudo).")
         sys.exit(1)
+
+def _kernel_version_tuple():
+    """(major, minor) du noyau courant, ex. (5, 15) pour '5.15.0-91-generic'."""
+    try:
+        release = os.uname().release
+        head = release.split("-")[0]
+        parts = head.split(".")
+        return (int(parts[0]), int(parts[1]))
+    except (IndexError, ValueError, AttributeError):
+        return None
+
+# dpi.o et combined.o utilisent bpf_loop() (scan des signatures DPI), qui
+# nécessite un noyau >= 5.17. Sans cette vérification préalable, un noyau
+# trop ancien échoue quand même, mais avec un message brut du vérifieur
+# eBPF (ex. "unknown func bpf_loop#181") bien moins clair pour l'utilisateur.
+_MIN_KERNEL_BY_OBJ = {
+    "dpi.o": (5, 17),
+    "combined.o": (5, 17),
+}
+
+def _check_kernel_requirement(o_file_name):
+    required = _MIN_KERNEL_BY_OBJ.get(o_file_name)
+    if required is None:
+        return True
+    current = _kernel_version_tuple()
+    if current is None:
+        print("[!] Impossible de déterminer la version du noyau (uname) — poursuite sans vérification préalable.")
+        return True
+    if current < required:
+        print(f"[!] ERREUR CRITIQUE : '{o_file_name}' nécessite bpf_loop(), disponible à partir du noyau "
+              f"{required[0]}.{required[1]}. Noyau actuel : {os.uname().release} ({current[0]}.{current[1]}).")
+        print("    Le chargement échouerait de toute façon au niveau du vérifieur eBPF, avec un message bien")
+        print("    moins clair (ex. 'unknown func bpf_loop#...'). Mettez à jour le noyau ou choisissez un")
+        print("    autre module (firewall.o / rate_limiter.o n'ont pas cette contrainte).")
+        return False
+    return True
 
 def _read_proc_stat():
     ctxt = 0
@@ -264,7 +335,17 @@ class XdpProgram:
         except json.JSONDecodeError:
             return None
         value = data.get("value")
-        return bytes(value) if value is not None else None
+        if value is None:
+            return None
+        # `bpftool -j map lookup` encodes each byte as a hex-string token
+        # (e.g. "0x64"), not a raw int -- bytes(value) silently raised
+        # "'str' object cannot be interpreted as an integer" on every call,
+        # previously hidden by a bare "except Exception: pass" in the one
+        # caller that existed at the time (read_u64 always returned 0).
+        try:
+            return bytes(int(b, 16) if isinstance(b, str) else b for b in value)
+        except (TypeError, ValueError):
+            return None
 
     def read_u64(self, map_name: str, index: int) -> int:
         raw = self.lookup(map_name, struct.pack("<I", index))
@@ -296,9 +377,22 @@ def configure_peer_filter(loader: XdpProgram):
     except (OSError, KeyError, RuntimeError) as e:
         print(f"[!] Filtre par adresse IP ignoré ({e})")
 
-def configure_firewall_maps(loader: XdpProgram):
+def _firewall_profile_settings(profile):
+    """Mêmes valeurs que get_profile_settings() dans firewall_v1.py — les
+    ports globalement autorisés (22/80/53) et le port iperf3 restent
+    identiques quel que soit le profil (déjà gérés hors de cette table,
+    voir plus bas) ; seuls les ports bloqués, ICMP et la protection HTTP
+    varient par profil."""
+    return {
+        "simple": {"blocked_ports": [23, 445, 3389], "allow_icmp": True, "protect_http": False},
+        "saturated": {"blocked_ports": [23, 445, 3389], "allow_icmp": True, "protect_http": True},
+        "malicious": {"blocked_ports": [23, 445, 3389, 8080], "allow_icmp": False, "protect_http": True},
+    }.get(profile, {"blocked_ports": [23, 445, 3389], "allow_icmp": True, "protect_http": False})
+
+def configure_firewall_maps(loader: XdpProgram, profile="simple"):
     if not loader.has_map("allowed_ports"):
         return
+    settings = _firewall_profile_settings(profile)
     try:
         loader.update("allowed_ports", struct.pack("<H", 22), struct.pack("<B", 1))
         loader.update("allowed_ports", struct.pack("<H", HTTP_PORT), struct.pack("<B", 1))
@@ -311,19 +405,24 @@ def configure_firewall_maps(loader: XdpProgram):
         # fonctionne correctement.
         loader.update("allowed_ports", struct.pack("<H", IPERF_PORT), struct.pack("<B", 1))
 
-        loader.update("blocked_ports", struct.pack("<H", 23), struct.pack("<B", 1))
-        loader.update("blocked_ports", struct.pack("<H", 445), struct.pack("<B", 1))
-        loader.update("blocked_ports", struct.pack("<H", 3389), struct.pack("<B", 1))
+        # Ports bloqués : dépend du profil (malicious ajoute le port 8080,
+        # comme firewall_v1.py). Map de type BPF_MAP_TYPE_HASH côté firewall.c,
+        # donc pas de souci à ajouter une clé de plus selon le profil.
+        for port in settings["blocked_ports"]:
+            loader.update("blocked_ports", struct.pack("<H", port), struct.pack("<B", 1))
 
-        loader.update("config", struct.pack("<I", 0), struct.pack("<I", 0))  # CFG_ALLOW_ICMP = 0
-        loader.update("config", struct.pack("<I", 1), struct.pack("<I", 1))  # CFG_PROTECT_HTTP = 1
+        loader.update("config", struct.pack("<I", 0), struct.pack("<I", 1 if settings["allow_icmp"] else 0))  # CFG_ALLOW_ICMP
+        loader.update("config", struct.pack("<I", 1), struct.pack("<I", 1 if settings["protect_http"] else 0))  # CFG_PROTECT_HTTP
         loader.update("http_conn_bkt", struct.pack("<I", 0),
                       struct.pack("<QQ", 10, time.time_ns()))
-        print("[*] Configuration du Pare-feu appliquée.")
+        print(f"[*] Configuration du pare-feu appliquée (profil {profile} : "
+              f"ICMP {'autorisé' if settings['allow_icmp'] else 'bloqué'}, "
+              f"HTTP rate-limité={'oui' if settings['protect_http'] else 'non'}, "
+              f"ports bloqués={settings['blocked_ports']}).")
     except (KeyError, RuntimeError) as e:
         print(f"[!] Configuration du pare-feu ignorée ({e})")
 
-def configure_dpi_maps(loader: XdpProgram):
+def configure_dpi_maps(loader: XdpProgram, profile="simple"):
     if not loader.has_map("http_port_cfg"):
         return
     try:
@@ -338,28 +437,169 @@ def configure_dpi_maps(loader: XdpProgram):
     except (KeyError, RuntimeError) as e:
         print(f"[!] Configuration DPI ignorée ({e})")
 
-def configure_rate_limiter_maps(loader: XdpProgram, rate=1000000, burst=250000):
+def _rate_limiter_profile_settings(profile):
+    """Mêmes valeurs que get_profile_settings() dans rate_limiter_v1.py,
+    converties de la notation tc (mbit, k) vers des octets/s et octets
+    bruts attendus par rl_config (rate_limiter.c travaille en octets, pas
+    en bits)."""
+    return {
+        "simple": {"rate_bps": 1_000_000, "burst_bytes": 32 * 1024},      # 8mbit, burst 32k
+        "saturated": {"rate_bps": 250_000, "burst_bytes": 16 * 1024},     # 2mbit, burst 16k
+        "malicious": {"rate_bps": 125_000, "burst_bytes": 8 * 1024},      # 1mbit, burst 8k
+    }.get(profile, {"rate_bps": 1_000_000, "burst_bytes": 32 * 1024})
+
+def configure_rate_limiter_maps(loader: XdpProgram, profile="simple"):
     if not loader.has_map("rl_config"):
         return
+    settings = _rate_limiter_profile_settings(profile)
+    rate = settings["rate_bps"]
+    burst = settings["burst_bytes"]
     try:
         loader.update("rl_config", struct.pack("<I", 0), struct.pack("<Q", rate))
         loader.update("rl_config", struct.pack("<I", 1), struct.pack("<Q", burst))
         loader.update("rl_config", struct.pack("<I", 2), struct.pack("<Q", IPERF_PORT))
         loader.update("rl_bucket", struct.pack("<I", 0),
                       struct.pack("<qQ", burst, time.time_ns()))
-        print(f"[*] Limiteur de débit actif sur port {IPERF_PORT}.")
+        print(f"[*] Limiteur de débit actif sur port {IPERF_PORT} (profil {profile} : "
+              f"{rate * 8 / 1_000_000:.0f} Mbit/s, burst {burst} octets).")
     except (KeyError, RuntimeError) as e:
         print(f"[!] Configuration du limiteur de débit ignorée ({e})")
 
 # ==========================================
 # GENERATEURS DE TRAFIC RESEAU
 # ==========================================
-def _probe_tcp_port(port: int, timeout=1.0) -> bool:
+# ==========================================
+# HELPERS REPRIS TELS QUELS DE firewall_v1.py
+# (mesure côté client, indépendante du mécanisme de filtrage testé)
+# ==========================================
+def _run_concurrent(fn, args_list, max_workers):
+    """Identique à _run_concurrent dans firewall_v1.py/dpi_v1.py."""
+    results = []
+    if max_workers <= 1:
+        for args in args_list:
+            results.append(fn(*args))
+        return results
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(fn, *args) for args in args_list]
+        for future in as_completed(futures):
+            results.append(future.result())
+    return results
+
+def _parse_ping_stats(output):
+    """Identique à _parse_ping_stats dans firewall_v1.py."""
+    stats = {
+        "packet_loss_pct": None,
+        "rtt_min_ms": None,
+        "rtt_avg_ms": None,
+        "rtt_max_ms": None,
+        "rtt_mdev_ms": None,
+    }
+    loss_match = re.search(r"(\d+) packets transmitted, (\d+) received, ([0-9.]+)% packet loss", output)
+    if loss_match:
+        stats["packet_loss_pct"] = float(loss_match.group(3))
+    rtt_match = re.search(r"(?:round-trip|rtt).*?=\s*([0-9.]+)/([0-9.]+)/([0-9.]+)/([0-9.]+)\s*ms", output)
+    if not rtt_match:
+        rtt_match = re.search(r"(?:round-trip|rtt).*?=\s*([0-9.]+)/([0-9.]+)/([0-9.]+)/([0-9.]+)", output)
+    if rtt_match:
+        stats["rtt_min_ms"] = float(rtt_match.group(1))
+        stats["rtt_avg_ms"] = float(rtt_match.group(2))
+        stats["rtt_max_ms"] = float(rtt_match.group(3))
+        stats["rtt_mdev_ms"] = float(rtt_match.group(4))
+    return stats
+
+def _run_pps_flood(server_ip, port, duration=3):
+    """Identique à _run_pps_flood dans firewall_v1.py : mesure côté client
+    (rapport hping3), donc valable sans changement quel que soit le
+    mécanisme de filtrage testé côté serveur."""
+    cmd = ["sudo", "hping3", "-S", "-p", str(port), "--flood", "-c", "20000", server_ip]
+    raw_output = ""
+    proc = None
     try:
-        with socket.create_connection((SERVER_IP, port), timeout=timeout):
-            return True
-    except Exception:
-        return False
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(duration)
+        proc.send_signal(signal.SIGINT)
+        stdout, stderr = proc.communicate(timeout=3)
+        raw_output = stdout + stderr
+    except subprocess.TimeoutExpired:
+        if proc:
+            proc.terminate()
+            stdout, stderr = proc.communicate()
+            raw_output = stdout + stderr
+    except Exception as e:
+        raw_output = f"Erreur lors du pps_flood: {e}"
+    finally:
+        if proc and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    match = re.search(r"(\d+)\s+packets transmitted", raw_output)
+    packets = int(match.group(1)) if match else 0
+    pps = round(packets / duration, 2) if duration > 0 else 0.0
+    return {"pps": pps, "packets": packets, "raw": raw_output}
+
+def _run_pps_probe(server_ip, port, duration=3, packet_len=64):
+    """Identique à _run_pps_probe dans main_v1.py / rate_limiter_v1.py :
+    petit paquet UDP en rafale pour mesurer les paquets/seconde effectifs
+    -- c'est là qu'un écart netfilter/tc vs XDP/eBPF a le plus de chances
+    d'apparaître. Distinct de _run_pps_flood ci-dessus (hping3, SYN flood
+    sur un port bloqué) : cette sonde utilise iperf3 -u sur le port
+    surveillé par le rate limiter, mesurée pendant que la limite est
+    encore active (voir l'appel dans execute_traffic_plan)."""
+    if not shutil.which("iperf3"):
+        return {"packets": None, "pps": None, "error": "iperf3_not_available"}
+    try:
+        proc = subprocess.run(
+            ["iperf3", "-c", server_ip, "-p", str(port), "-u", "-b", "0", "-l", str(packet_len), "-t", str(duration), "-J"],
+            capture_output=True, text=True, timeout=duration + 15,
+        )
+        data = json.loads(proc.stdout)
+        summary = data.get("end", {}).get("sum") or {}
+        packets = summary.get("packets")
+        seconds = summary.get("seconds")
+        return {
+            "packets": packets,
+            "seconds": seconds,
+            "pps": (packets / seconds) if packets and seconds else None,
+        }
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, AttributeError, OSError):
+        return {"packets": None, "pps": None, "error": "parse_failed"}
+
+def check():
+    """Test de connectivité préalable vers SERVER_IP — port pour port,
+    probe pour probe, la même logique que check() dans main_v1.py (ping,
+    puis sonde du port iperf3, puis sonde du port HTTP). Un échec ici
+    arrête le script avant même de proposer le choix de profil/module,
+    exactement comme côté user_space."""
+    ok = True
+    try:
+        r = subprocess.run(["ping", "-c", "1", "-W", "2", SERVER_IP], capture_output=True, timeout=10)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        print(f"[main_xdp] Ping vers {SERVER_IP} a échoué/expiré ({e})")
+        r = subprocess.CompletedProcess(args=[], returncode=1)
+    print(f"Ping {SERVER_IP}         : {'OK' if r.returncode == 0 else 'ECHEC'}")
+    if r.returncode != 0:
+        ok = False
+
+    try:
+        r = subprocess.run(["nc", "-z", "-w", "2", SERVER_IP, str(IPERF_PORT)], capture_output=True, timeout=10)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        print(f"[main_xdp] Sonde du port iperf3 échouée/expirée ({e})")
+        r = subprocess.CompletedProcess(args=[], returncode=1)
+    print(f"iperf3 :{IPERF_PORT}          : {'OK' if r.returncode == 0 else f'ECHEC (lancer sur {SERVER_IP} : iperf3 -s -p {IPERF_PORT})'}")
+    if r.returncode != 0:
+        ok = False
+
+    try:
+        r = subprocess.run(["nc", "-z", "-w", "2", SERVER_IP, str(HTTP_PORT)], capture_output=True, timeout=10)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        print(f"[main_xdp] Sonde du port HTTP échouée/expirée ({e})")
+        r = subprocess.CompletedProcess(args=[], returncode=1)
+    print(f"HTTP   :{HTTP_PORT}           : {'OK' if r.returncode == 0 else f'ECHEC (lancer sur {SERVER_IP} : python3 -m http.server {HTTP_PORT})'}")
+
+    return ok
 
 def _run_curl(agent_signature: str = None) -> bool:
     cmd = ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-m", "3", f"http://{SERVER_IP}:{HTTP_PORT}/"]
@@ -371,60 +611,184 @@ def _run_curl(agent_signature: str = None) -> bool:
     except (subprocess.TimeoutExpired, OSError, ValueError):
         return False
 
-def _run_iperf_client(duration=4) -> float:
+def _run_iperf_client(duration=4) -> dict:
+    """Runs one iperf3 client and returns mbps plus retransmits/lost_packets
+    -- iperf3's JSON already has these (see _parse_iperf_json), we just
+    weren't keeping them before. retransmits/lost_packets matter for
+    telling a rate limiter's shaping behavior apart from a firewall's
+    (e.g. drops vs TCP backoff), which a bare mbps number hides."""
     cmd = ["iperf3", "-c", SERVER_IP, "-p", str(IPERF_PORT), "-t", str(duration), "-J"]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=duration + 15)
         data = json.loads(res.stdout)
-        bits = data.get("end", {}).get("sum_received", {}).get("bits_per_second", 0)
-        return bits / 1_000_000
+        end = data.get("end", {})
+        bits = end.get("sum_received", {}).get("bits_per_second", 0)
+        retransmits = end.get("sum_sent", {}).get("retransmits")
+        lost_packets = end.get("sum_received", {}).get("lost_packets")
+        return {"mbps": bits / 1_000_000, "retransmits": retransmits, "lost_packets": lost_packets}
     except (subprocess.TimeoutExpired, OSError, ValueError, json.JSONDecodeError):
-        return 0.0
+        return {"mbps": 0.0, "retransmits": None, "lost_packets": None}
 
-def execute_traffic_plan(profile, module_name):
+def _firewall_test_params(profile):
+    """Mêmes valeurs que test() dans firewall_v1.py : nombre de pings et de
+    tentatives de connexion par port, selon le profil."""
+    if profile == "saturated":
+        return {"ping_count": 10, "port_attempts": 5}
+    elif profile == "malicious":
+        return {"ping_count": 5, "port_attempts": 3}
+    return {"ping_count": 3, "port_attempts": 1}
+
+def _rate_limiter_test_duration(profile):
+    """Mêmes durées que get_profile_settings() dans rate_limiter_v1.py."""
+    return {"simple": 4, "saturated": 8, "malicious": 6}.get(profile, 4)
+
+def _dpi_test_params(profile):
+    """Mêmes valeurs que test() dans dpi_v1.py : nombre de requêtes
+    bénignes/malveillantes par répétition, selon le profil."""
+    if profile == "saturated":
+        return {"benign_count": 4, "malicious_count": 2}
+    elif profile == "malicious":
+        return {"benign_count": 2, "malicious_count": 4}
+    return {"benign_count": 2, "malicious_count": 1}
+
+def execute_traffic_plan(profile, module_name, loader=None, repeat_index=0, total_repeats=1):
     print(f"[➔] Lancement du plan de trafic [{profile}] pour le module [{module_name}]")
     metrics = {}
 
     if module_name in ["firewall", "sequential", "combined"]:
+        params = _firewall_test_params(profile)
+
         try:
-            ping_res = subprocess.run(["ping", "-c", "3", "-W", "1", SERVER_IP], capture_output=True, text=True, timeout=10)
-            metrics["ping_ok"] = "0% packet loss" in ping_res.stdout
+            ping_res = subprocess.run(["ping", "-c", str(params["ping_count"]), SERVER_IP],
+                                       capture_output=True, text=True,
+                                       timeout=params["ping_count"] * 2 + 10)
         except (subprocess.TimeoutExpired, OSError) as e:
             print(f"[!] Ping vers {SERVER_IP} a échoué/expiré ({e}).")
-            metrics["ping_ok"] = False
+            ping_res = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="timeout")
+        ping_stats = _parse_ping_stats(ping_res.stdout)
+        metrics["ping_ok"] = ping_stats["packet_loss_pct"] is not None and ping_stats["packet_loss_pct"] < 100
+        metrics["ping_latency_ms"] = ping_stats["rtt_avg_ms"]
+        metrics["ping_loss_pct"] = ping_stats["packet_loss_pct"]
+        metrics["ping_jitter_ms"] = ping_stats["rtt_mdev_ms"]
 
-        metrics["port_80_allowed"] = _probe_tcp_port(HTTP_PORT)
-        metrics["port_23_blocked"] = not _probe_tcp_port(23)
+        def _check_port(port):
+            r = subprocess.run(["nc", "-z", "-v", "-w", "2", SERVER_IP, str(port)], capture_output=True, text=True)
+            return r.returncode == 0
 
-        if profile in ["saturated", "malicious"] and shutil.which("hping3"):
-            print("[Trafic] Lancement d'un flood SYN par hping3...")
-            try:
-                subprocess.run(["sudo", "hping3", "-S", "-p", "23", "--flood", "-c", "4000", SERVER_IP],
-                               capture_output=True, timeout=30)
-            except (subprocess.TimeoutExpired, OSError) as e:
-                print(f"[!] Flood hping3 interrompu/échoué ({e}) — poursuite du test.")
+        allowed_results = _run_concurrent(_check_port, [(HTTP_PORT,) for _ in range(params["port_attempts"])], CONCURRENT_USERS)
+        metrics["port_80_allowed"] = all(allowed_results) if allowed_results else False
+
+        blocked_results = _run_concurrent(_check_port, [(23,) for _ in range(params["port_attempts"])], CONCURRENT_USERS)
+        metrics["port_23_blocked"] = not any(blocked_results) if blocked_results else True
+
+        # Comme firewall_v1.py : le flood pps ne se mesure qu'une fois, après
+        # la dernière répétition — pas à chaque répétition, pour rester
+        # comparable (même nombre de floods des deux côtés, quel que soit
+        # REPEATS).
+        if repeat_index == total_repeats - 1 and profile in ["saturated", "malicious"] and shutil.which("hping3"):
+            print("[Trafic] Lancement d'un flood SYN par hping3 (mesure pps)...")
+            pps_flood = _run_pps_flood(SERVER_IP, 23, duration=3)
+            metrics["pps_flood_pps"] = pps_flood["pps"]
+            metrics["pps_flood_packets"] = pps_flood["packets"]
 
     if module_name in ["dpi", "sequential", "combined"]:
+        params = _dpi_test_params(profile)
+        dpi_signatures = ["malicious_payload_test", "sqlmap", "union select"]
         try:
-            with ThreadPoolExecutor(max_workers=CONCURRENT_USERS) as executor:
-                futures = [executor.submit(_run_curl, "Mozilla/5.0 (Benign)")]
-                if profile == "malicious":
-                    futures.append(executor.submit(_run_curl, "malicious_payload_test"))
-                    futures.append(executor.submit(_run_curl, "sqlmap"))
-                results = [f.result() for f in futures]
-                metrics["http_success_rate"] = sum(1 for r in results if r) / len(results)
+            benign_args = [("Mozilla/5.0 (Benign)",) for _ in range(params["benign_count"])]
+            # Comme dpi_v1.py : malicious_count répétitions de CHACUNE des 3
+            # signatures, pas malicious_count requêtes au total.
+            malicious_args = [(sig,) for _ in range(params["malicious_count"]) for sig in dpi_signatures]
+            all_results = _run_concurrent(_run_curl, benign_args + malicious_args, CONCURRENT_USERS)
+            metrics["http_success_rate"] = sum(1 for r in all_results if r) / len(all_results) if all_results else 0.0
+            metrics["http_requests_total"] = len(all_results)
         except Exception as e:
             print(f"[!] Sonde HTTP/DPI échouée ({e}).")
             metrics["http_success_rate"] = 0.0
 
     if module_name in ["rate_limiter", "sequential", "combined"]:
-        duration = 6 if profile == "saturated" else 4
-        mbps = _run_iperf_client(duration=duration)
-        metrics["throughput_mbps"] = mbps
-        print(f"[Mesure] Bande passante : {mbps:.2f} Mbps")
+        rl_settings = _rate_limiter_profile_settings(profile)
+        duration = _rate_limiter_test_duration(profile)
+
+        if loader is not None and loader.has_map("rl_config"):
+            # "Avant limite" : comme rate_limiter_v1.py qui mesure le débit
+            # avant d'appeler setup(), on lève temporairement la limite
+            # (valeur très haute = effectivement non limité) sur le
+            # programme déjà attaché, plutôt que de le recharger.
+            try:
+                loader.update("rl_config", struct.pack("<I", 0), struct.pack("<Q", 10_000_000_000))
+                loader.update("rl_config", struct.pack("<I", 1), struct.pack("<Q", 10_000_000_000))
+                loader.update("rl_bucket", struct.pack("<I", 0), struct.pack("<qQ", 10_000_000_000, time.time_ns()))
+            except (KeyError, RuntimeError) as e:
+                print(f"[!] Impossible de lever temporairement la limite ({e}).")
+
+        before_result = _run_iperf_client(duration=duration)
+        before_mbps = before_result["mbps"]
+        metrics["before_limit_mbps"] = before_mbps
+        metrics["before_limit_retransmits"] = before_result["retransmits"]
+        metrics["before_limit_lost_packets"] = before_result["lost_packets"]
+        print(f"[Mesure] Débit sans limite : {before_mbps:.2f} Mbps")
+
+        if loader is not None and loader.has_map("rl_config"):
+            # "Après limite" : on réapplique la vraie configuration du profil
+            # (identique à ce que setup() réapplique dans rate_limiter_v1.py).
+            try:
+                loader.update("rl_config", struct.pack("<I", 0), struct.pack("<Q", rl_settings["rate_bps"]))
+                loader.update("rl_config", struct.pack("<I", 1), struct.pack("<Q", rl_settings["burst_bytes"]))
+                loader.update("rl_bucket", struct.pack("<I", 0), struct.pack("<qQ", rl_settings["burst_bytes"], time.time_ns()))
+            except (KeyError, RuntimeError) as e:
+                print(f"[!] Impossible de réappliquer la limite ({e}).")
+
+        after_result = _run_iperf_client(duration=duration)
+        after_mbps = after_result["mbps"]
+        metrics["after_limit_mbps"] = after_mbps
+        metrics["after_limit_retransmits"] = after_result["retransmits"]
+        metrics["after_limit_lost_packets"] = after_result["lost_packets"]
+        metrics["throughput_mbps"] = after_mbps  # conservé pour compat. des lecteurs existants
+        metrics["reduction_mbps"] = before_mbps - after_mbps
+        print(f"[Mesure] Débit avec limite {rl_settings['rate_bps'] * 8 / 1_000_000:.0f} Mbit/s : {after_mbps:.2f} Mbps")
+
+        # Sondage pps (UDP, petits paquets), mesuré pendant que la limite
+        # est encore active -- même emplacement/rationale que
+        # rate_limiter_v1.py et main_v1.py ("sous limite").
+        pps_probe = _run_pps_probe(SERVER_IP, IPERF_PORT, duration=3)
+        metrics["pps_probe_pps"] = pps_probe.get("pps")
 
     time.sleep(1)
     return metrics
+
+def _aggregate_repeats(runs):
+    """Agrège une liste de dicts de métriques (une entrée par répétition) en
+    moyenne/médiane/écart-type par métrique numérique, plus les valeurs
+    brutes de chaque répétition (clé 'runs') pour ne rien perdre.
+
+    Miroir de ce que fait déjà `rate_limiter_v1.py` côté user_space
+    (avant_list/after_list moyennés sur REPEATS), mais généralisé à
+    n'importe quelle métrique numérique (booléens inclus, traités comme
+    0/1 — leur moyenne est directement un taux de succès) et complété
+    d'un écart-type, absent côté user_space.
+    """
+    if not runs:
+        return {"repeats_completed": 0, "runs": []}
+
+    keys = set()
+    for r in runs:
+        keys.update(r.keys())
+
+    aggregated = {"repeats_completed": len(runs), "runs": runs}
+    for key in sorted(keys):
+        values = [r[key] for r in runs if r.get(key) is not None]
+        numeric_values = [float(v) for v in values if isinstance(v, (int, float))]
+        if not numeric_values:
+            continue
+        aggregated[f"{key}_mean"] = statistics.mean(numeric_values)
+        aggregated[f"{key}_median"] = statistics.median(numeric_values)
+        # pstdev (écart-type de population) plutôt que stdev (échantillon) :
+        # accepte un nombre de valeurs 1 sans division par zéro, ce qui compte
+        # puisqu'une répétition individuelle peut échouer sans faire échouer
+        # les autres (voir l'isolation par répétition dans run_benchmark_cycle).
+        aggregated[f"{key}_stdev"] = statistics.pstdev(numeric_values)
+    return aggregated
 
 # ==========================================
 # CYCLE DE VIE ET CHARGEMENT STATIQUE eBPF
@@ -432,6 +796,12 @@ def execute_traffic_plan(profile, module_name):
 def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, profile):
     global _active_loader
     print(f"\n--- Initialisation XDP : {module_label} (Profil: {profile}) ---")
+
+    # Un couple .json/.csv par (module, profil, run) -- stampé avec RUN_ID
+    # pour ne JAMAIS écraser un run précédent (voir aussi master_results.csv
+    # plus bas, qui accumule une ligne par run pour l'analyse comparative).
+    json_path = RESULTS_DIR / f"{module_label}_{profile}_{RUN_ID}.json"
+    csv_path = json_path.with_suffix(".csv")
 
     base_dir = Path(__file__).resolve().parent
     full_o_path = base_dir / o_file
@@ -445,6 +815,9 @@ def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, prof
     if not full_o_path.exists():
         print(f"\n[!] ERREUR CRITIQUE : Impossible de trouver '{o_file}'.")
         print(f"    Avez-vous oublié d'exécuter la commande 'make' dans le dossier eBPF ?")
+        return None
+
+    if not _check_kernel_requirement(o_file):
         return None
 
     try:
@@ -478,6 +851,11 @@ def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, prof
     _active_loader = loader
 
     print(f"[*] Hook XDP attaché sur l'interface {INTERFACE} (mode {loader.mode}, fonction {function_name}).")
+    if loader.mode != "native":
+        print("[!] ATTENTION : mode générique (SKB), pas natif — le driver de la carte réseau ne supporte")
+        print("    probablement pas XDP natif sur cette machine. Une partie du gain de performance attendu")
+        print("    face à netfilter/tc peut ne pas se matérialiser dans ce mode. C'est enregistré dans le")
+        print("    CSV (colonne 'attach_mode') : à prendre en compte dans l'interprétation des résultats.")
 
     extra_metrics = {}
     status = "ok"
@@ -489,18 +867,28 @@ def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, prof
 
         if map_config_fn:
             try:
-                map_config_fn(loader)
+                map_config_fn(loader, profile)
             except Exception as e:
                 print(f"[!] Configuration des maps du module échouée ({e}) — le module tourne avec ses valeurs par défaut.")
                 status = "partial (config maps)"
 
-        try:
-            extra_metrics = execute_traffic_plan(profile, module_label)
-        except Exception as e:
-            print(f"[-] Erreur durant la génération de trafic : {e}")
-            status = "partial (traffic)"
+        traffic_runs = []
+        for i in range(REPEATS):
+            print(f"\n--- Répétition {i+1}/{REPEATS} ({module_label}, profil {profile}) ---")
+            try:
+                traffic_runs.append(execute_traffic_plan(profile, module_label, loader=loader, repeat_index=i, total_repeats=REPEATS))
+            except Exception as e:
+                # Une répétition qui échoue ne doit pas priver les autres de
+                # leur mesure : on la saute et on continue, comme pour les
+                # blocs isolés de execute_traffic_plan() lui-même.
+                print(f"[-] Répétition {i+1}/{REPEATS} échouée : {e}")
 
-        _display_live_kernel_stats(loader, module_label)
+        if not traffic_runs:
+            status = "partial (traffic)"
+        elif len(traffic_runs) < REPEATS:
+            status = f"partial (traffic: {len(traffic_runs)}/{REPEATS} répétitions)"
+        extra_metrics = _aggregate_repeats(traffic_runs)
+        extra_metrics.update(_read_kernel_stats(loader, module_label))
 
     except Exception as e:
         # Filet de sécurité final : ne devrait plus rien remonter jusqu'ici
@@ -525,59 +913,170 @@ def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, prof
         print(f"[!] Impossible de lire /proc/stat après le test ({e}) — les métriques CPU seront absentes.")
         cpu_deltas = {}
 
-    report_data = {
+    results = {
         "module": module_label,
         "stack": STACK,
         "target": SERVER_IP,
         "traffic_profile": profile,
         "repeats": REPEATS,
+        "repeats_completed": extra_metrics.get("repeats_completed", 0),
         "concurrent_users": CONCURRENT_USERS,
+        "interface": INTERFACE,
+        "attach_mode": loader.mode,
+        "status": status,
+        "cpu": cpu_deltas,
+        "metrics": extra_metrics,
+    }
+
+    try:
+        json_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
+        print(f"[main_xdp] Résultats sauvegardés dans {json_path}")
+    except OSError as e:
+        print(f"[!] Échec de l'écriture du JSON de résultats ({e}).")
+
+    # CSV export : une seule ligne, mêmes noms de colonnes communes que
+    # firewall_v1.py / dpi_v1.py / rate_limiter_v1.py / le mode combiné de
+    # main_v1.py (stack, module, target, traffic_profile, repeats,
+    # concurrent_users, cpu_softirq_pct, cpu_context_switches, status), pour
+    # que les CSV des deux stacks se concatènent sans renommage de colonnes.
+    # Les métriques propres à chaque module (ports, débit, détections...)
+    # restent compactées dans extra_metrics_json, comme déjà pour l'agrégat
+    # des répétitions.
+    csv_row = {
+        "module": module_label,
+        "stack": STACK,
+        "target": SERVER_IP,
+        "traffic_profile": profile,
+        "repeats": REPEATS,
+        "repeats_completed": results["repeats_completed"],
+        "concurrent_users": CONCURRENT_USERS,
+        "interface": INTERFACE,
+        "attach_mode": loader.mode,
         "cpu_softirq_pct": cpu_deltas.get("softirq_pct"),
         "cpu_context_switches": cpu_deltas.get("context_switches"),
         "status": status,
-        "extra_metrics_json": json.dumps(extra_metrics)
+        "extra_metrics_json": json.dumps(extra_metrics),
     }
+    try:
+        with csv_path.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(csv_row.keys()))
+            writer.writeheader()
+            writer.writerow(csv_row)
+        print(f"[main_xdp] CSV sauvegardé dans {csv_path}")
+    except OSError as e:
+        print(f"[!] Échec de l'écriture du CSV ({e}). Ligne concernée :")
+        print(f"    {json.dumps(csv_row)}")
 
-    _save_to_csv(report_data)
-    return report_data
+    _append_master_row({
+        "run_id": RUN_ID,
+        "timestamp": datetime.datetime.now().isoformat(),
+        "script": "main_xdp",
+        "stack": STACK,
+        "mode": "individual",
+        "module": module_label,
+        "target": SERVER_IP,
+        "traffic_profile": profile,
+        "concurrent_users": CONCURRENT_USERS,
+        "status": status,
+        "throughput_mbps": extra_metrics.get("throughput_mbps_mean", extra_metrics.get("after_limit_mbps_mean")),
+        "ping_avg_ms": None,
+        "ping_loss_pct": None,
+        "cpu_softirq_pct": cpu_deltas.get("softirq_pct"),
+        "cpu_context_switches": cpu_deltas.get("context_switches"),
+        "extra_metrics_json": json.dumps(extra_metrics, ensure_ascii=False),
+    })
+    print(f"[main_xdp] Ligne ajoutée au master CSV : {MASTER_CSV}")
 
-def _display_live_kernel_stats(loader: XdpProgram, label):
+    return results
+
+def _read_kernel_stats(loader: XdpProgram, label) -> dict:
+    """Reads the eBPF program's own in-kernel counters -- these are exact
+    (every packet the program actually saw), unlike client-side pass/fail
+    checks which only sample what got through to the client. Also prints
+    them for live visibility, same as before.
+
+    Previously this only printed 'stats'/'dpi_stats' index 0/1 and
+    'rl_stats' index 0/1, and never read the per-signature 'detections'
+    map at all -- several kernel-side counters that already existed were
+    silently discarded instead of being saved into the results.
+    """
     print("[*] --- Compteurs du Noyau (Kernel Maps) ---")
+    kstats = {}
     try:
         if label in ["firewall", "combined"] and loader.has_map("stats"):
-            print(f"  | Firewall - Paquets Passés: {loader.read_u64('stats', 0)}")
-            print(f"  | Firewall - Paquets Rejetés (DROP): {loader.read_u64('stats', 1)}")
+            kstats["kstat_fw_passed"] = loader.read_u64("stats", 0)
+            kstats["kstat_fw_dropped"] = loader.read_u64("stats", 1)
+            kstats["kstat_fw_icmp_allowed"] = loader.read_u64("stats", 2)
+            kstats["kstat_fw_http_conn_bucket_rejected"] = loader.read_u64("stats", 3)
+            print(f"  | Firewall - Paquets Passés: {kstats['kstat_fw_passed']}")
+            print(f"  | Firewall - Paquets Rejetés (DROP): {kstats['kstat_fw_dropped']}")
+            print(f"  | Firewall - ICMP autorisés: {kstats['kstat_fw_icmp_allowed']}")
+            print(f"  | Firewall - Connexions HTTP rejetées (seau à jetons): {kstats['kstat_fw_http_conn_bucket_rejected']}")
         if label in ["dpi", "combined"] and loader.has_map("dpi_stats"):
-            print(f"  | DPI - Paquets HTTP Légitimes: {loader.read_u64('dpi_stats', 0)}")
-            print(f"  | DPI - Paquets Bloqués: {loader.read_u64('dpi_stats', 1)}")
+            kstats["kstat_dpi_legit"] = loader.read_u64("dpi_stats", 0)
+            kstats["kstat_dpi_blocked"] = loader.read_u64("dpi_stats", 1)
+            print(f"  | DPI - Paquets HTTP Légitimes: {kstats['kstat_dpi_legit']}")
+            print(f"  | DPI - Paquets Bloqués: {kstats['kstat_dpi_blocked']}")
+            if loader.has_map("detections"):
+                # Même ordre que configure_dpi_maps() : index 0/1/2 ==
+                # "malicious_payload_test"/"sqlmap"/"union select".
+                sig_names = ["malicious_payload_test", "sqlmap", "union_select"]
+                detections_by_signature = {}
+                for idx, name in enumerate(sig_names):
+                    detections_by_signature[name] = loader.read_u64("detections", idx)
+                kstats["kstat_dpi_detections_by_signature"] = detections_by_signature
+                print(f"  | DPI - Détections par signature: {detections_by_signature}")
         if label in ["rate_limiter", "combined"] and loader.has_map("rl_stats"):
-            print(f"  | Rate Limiter - Paquets Conformes: {loader.read_u64('rl_stats', 0)}")
-            print(f"  | Rate Limiter - Paquets Rejetés: {loader.read_u64('rl_stats', 1)}")
-    except Exception:
-        pass
+            kstats["kstat_rl_compliant"] = loader.read_u64("rl_stats", 0)
+            kstats["kstat_rl_dropped"] = loader.read_u64("rl_stats", 1)
+            kstats["kstat_rl_bytes_passed"] = loader.read_u64("rl_stats", 2)
+            print(f"  | Rate Limiter - Paquets Conformes: {kstats['kstat_rl_compliant']}")
+            print(f"  | Rate Limiter - Paquets Rejetés: {kstats['kstat_rl_dropped']}")
+            print(f"  | Rate Limiter - Octets passés: {kstats['kstat_rl_bytes_passed']}")
+    except Exception as e:
+        print(f"[!] Lecture des compteurs noyau incomplète ({e})")
     print("[*] ----------------------------------------")
+    return kstats
 
-def _save_to_csv(row_dict):
-    ordered_fieldnames = [
-        "module", "stack", "target", "traffic_profile", "repeats",
-        "concurrent_users", "cpu_softirq_pct", "cpu_context_switches",
-        "status", "extra_metrics_json"
-    ]
+def _write_sequential_summary(collected_results, profile):
+    """Résumé multi-module en mode séquentiel — même principe que le mode
+    'individual' de main_v1.py (summary_<profile>.json/.csv), qui agrège
+    les résultats des 3 modules lancés à la suite dans un seul couple de
+    fichiers, en plus des fichiers par module déjà écrits par
+    run_benchmark_cycle."""
+    summary_json = RESULTS_DIR / f"summary_{profile}_{RUN_ID}.json"
+    summary_csv = RESULTS_DIR / f"summary_{profile}_{RUN_ID}.csv"
+
     try:
-        file_exists = CSV_FILE.exists()
-        with CSV_FILE.open("a", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=ordered_fieldnames)
-            if not file_exists:
-                writer.writeheader()
-            writer.writerow(row_dict)
-        print(f"[OK] Métriques écrites dans {CSV_FILE}")
+        summary_json.write_text(json.dumps(collected_results, indent=2), encoding="utf-8")
+        print(f"[main_xdp] Résumé séquentiel sauvegardé dans {summary_json}")
     except OSError as e:
-        # Disque plein, permissions, chemin supprimé entre-temps... Les
-        # données restent disponibles dans report_data / le JSON affiché à
-        # l'écran ; on ne fait pas échouer tout le run pour un problème
-        # d'écriture du CSV.
-        print(f"[!] Échec de l'écriture du CSV ({e}). Données de ce cycle :")
-        print(f"    {json.dumps(row_dict)}")
+        print(f"[!] Échec de l'écriture du résumé JSON ({e}).")
+
+    fieldnames = ["module", "stack", "target", "traffic_profile", "repeats", "repeats_completed",
+                  "concurrent_users", "attach_mode", "cpu_softirq_pct", "cpu_context_switches", "status"]
+    try:
+        with summary_csv.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=fieldnames)
+            writer.writeheader()
+            for label, data in collected_results.items():
+                cpu = data.get("cpu", {}) if isinstance(data, dict) else {}
+                writer.writerow({
+                    "module": label,
+                    "stack": data.get("stack", STACK),
+                    "target": data.get("target", SERVER_IP),
+                    "traffic_profile": data.get("traffic_profile", profile),
+                    "repeats": data.get("repeats", REPEATS),
+                    "repeats_completed": data.get("repeats_completed", 0),
+                    "concurrent_users": data.get("concurrent_users", CONCURRENT_USERS),
+                    "attach_mode": data.get("attach_mode"),
+                    "cpu_softirq_pct": cpu.get("softirq_pct"),
+                    "cpu_context_switches": cpu.get("context_switches"),
+                    "status": data.get("status", "failed"),
+                })
+        print(f"[main_xdp] CSV résumé sauvegardé dans {summary_csv}")
+    except OSError as e:
+        print(f"[!] Échec de l'écriture du CSV résumé ({e}).")
 
 # ==========================================
 # INTERFACE UTILISATEUR DE PILOTAGE
@@ -600,6 +1099,11 @@ def _safe_input(prompt: str) -> str:
 if __name__ == "__main__":
     try:
         _check_sudo()
+
+        print(f"=== Test de connectivité vers {SERVER_IP} ===\n")
+        if not check():
+            print("\nErreur : corriger les services manquants avant de lancer les tests.")
+            sys.exit(1)
 
         print("==================================================")
         print("   BENCHMARK KERNEL-SPACE eBPF/XDP AUTOMATISÉ     ")
@@ -637,7 +1141,7 @@ if __name__ == "__main__":
                 ("rate_limiter.o", "xdp_rate_limiter", configure_rate_limiter_maps, "rate_limiter")
             ],
             "5": [("combined.o", "xdp_combined_stack",
-                   lambda loader: [configure_firewall_maps(loader), configure_dpi_maps(loader), configure_rate_limiter_maps(loader)],
+                   lambda loader, profile: [configure_firewall_maps(loader, profile), configure_dpi_maps(loader, profile), configure_rate_limiter_maps(loader, profile)],
                    "combined")]
         }
 
@@ -646,11 +1150,15 @@ if __name__ == "__main__":
             sys.exit(1)
 
         any_success = False
+        collected_results = {}
         for o_file_name, func, config_fn, label in targets[mode_choice]:
             try:
                 result = run_benchmark_cycle(o_file_name, func, config_fn, label, chosen_profile)
                 if result is not None:
                     any_success = True
+                    collected_results[label] = result
+                else:
+                    collected_results[label] = {"status": "failed"}
             except Exception as e:
                 # run_benchmark_cycle gère déjà ses propres erreurs internes ;
                 # ceci ne devrait donc normalement jamais se déclencher, mais
@@ -658,9 +1166,16 @@ if __name__ == "__main__":
                 # qu'un module qui plante empêche les suivants de s'exécuter.
                 print(f"[-] Le module '{label}' a échoué de façon inattendue : {e}")
                 print("    Passage au module suivant (le cas échéant).")
+                collected_results[label] = {"status": "failed", "error": str(e)}
+
+        if mode_choice == "4":
+            # Mode séquentiel : même principe que le mode "individual" de
+            # main_v1.py, qui écrit un résumé agrégeant les 3 modules en plus
+            # de leurs fichiers individuels.
+            _write_sequential_summary(collected_results, chosen_profile)
 
         if any_success:
-            print(f"\n[✔] Évaluation terminée. Données agrégées dans : {CSV_FILE}")
+            print(f"\n[✔] Évaluation terminée. Résultats dans : {RESULTS_DIR}")
         else:
             print("\n[!] Aucun module n'a produit de résultat exploitable. Consultez les erreurs ci-dessus.")
             sys.exit(1)

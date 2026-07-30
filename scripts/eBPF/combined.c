@@ -264,11 +264,13 @@ static __always_inline int run_rate_limiter(struct xdp_md *ctx, struct hdr_curso
 
     __u64 now = bpf_ktime_get_ns();
     __u64 elapsed = now - b->last_refill_ns;
-    b->last_refill_ns = now;
 
-    __s64 refill = (elapsed * (*rate)) / 1000000000ULL;
-    b->tokens_bytes += refill;
-    if (b->tokens_bytes > (__s64)*burst) b->tokens_bytes = (__s64)*burst;
+    __s64 refill = (__s64)((*rate) * elapsed / 1000000000ULL);
+    if (refill > 0) {
+        b->tokens_bytes += refill;
+        if (b->tokens_bytes > (__s64)*burst) b->tokens_bytes = (__s64)*burst;
+        b->last_refill_ns = now;
+    }
 
     if (b->tokens_bytes < (__s64)pkt_len) {
         rl_bump(1, 1); return XDP_DROP;

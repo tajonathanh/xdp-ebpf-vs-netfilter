@@ -183,13 +183,16 @@ def _capture_environment() -> dict:
 
 
 def clean_previous_results():
+    # Capture files in /tmp are per-repeat scratch files (named by repeat
+    # index, not by run), safe to clear every launch. RESULTS_FILE is a
+    # per-run snapshot, also safe to clear. CSV_FILE is append-only
+    # history (see the "a" mode below) and must never be deleted here.
     for cap in Path(CAPTURE_FILE_BASE).parent.glob(f"{Path(CAPTURE_FILE_BASE).name}_{TRAFFIC_PROFILE}_*.txt"):
         if cap.is_file():
             cap.unlink()
-    for path in (RESULTS_FILE, CSV_FILE):
-        if path.exists():
-            path.unlink()
-    print("[dpi_v1] Anciennes captures et résultats supprimés")
+    if RESULTS_FILE.exists():
+        RESULTS_FILE.unlink()
+    print("[dpi_v1] Anciennes captures et snapshot JSON supprimés (l'historique CSV est conservé)")
 
 
 def setup():

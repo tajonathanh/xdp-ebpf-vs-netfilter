@@ -44,18 +44,34 @@ int xdp_rate_limiter(struct xdp_md *ctx) {
     if (eth_proto < 0 || eth_proto != ETH_P_IP) return XDP_PASS;
 
     int ip_proto = parse_iphdr(&nh, data_end, &iph);
-    if (ip_proto < 0 || ip_proto != IPPROTO_TCP) return XDP_PASS;
+    // Matches TCP and UDP, like combined.c and like the tc filter used by
+    // rate_limiter_v1.py/main_v1.py ("match ip dport", no protocol match).
+    // rate_limiter_v1.py's own test deliberately measures a UDP pps probe
+    // while this limit is still active ("sous limite"), so TCP-only here
+    // would silently exempt that traffic and disagree with both the
+    // combined XDP program and the user-space reference behavior.
+    if (ip_proto < 0 || (ip_proto != IPPROTO_TCP && ip_proto != IPPROTO_UDP)) return XDP_PASS;
 
     if (!peer_filter_pass(iph)) return XDP_PASS;
 
-    struct tcphdr *tcph = nh.pos;
-    if ((void *)tcph + sizeof(*tcph) > data_end) return XDP_PASS;
+    __u16 dport, sport;
+    if (ip_proto == IPPROTO_TCP) {
+        struct tcphdr *tcph = nh.pos;
+        if ((void *)tcph + sizeof(*tcph) > data_end) return XDP_PASS;
+        dport = bpf_ntohs(tcph->dest);
+        sport = bpf_ntohs(tcph->source);
+    } else {
+        struct udphdr *udph = nh.pos;
+        if ((void *)udph + sizeof(*udph) > data_end) return XDP_PASS;
+        dport = bpf_ntohs(udph->dest);
+        sport = bpf_ntohs(udph->source);
+    }
 
     __u32 port_key = 2;
     __u64 *watched_port = bpf_map_lookup_elem(&rl_config, &port_key);
     __u16 wport = watched_port ? (__u16)*watched_port : 5201;
 
-    if (bpf_ntohs(tcph->dest) != wport && bpf_ntohs(tcph->source) != wport) return XDP_PASS;
+    if (dport != wport && sport != wport) return XDP_PASS;
 
     __u32 rate_key = 0, burst_key = 1, bkey = 0;
     __u64 *rate = bpf_map_lookup_elem(&rl_config, &rate_key);

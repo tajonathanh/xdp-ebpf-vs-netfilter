@@ -9,6 +9,7 @@ import sys
 import signal
 import atexit
 import time
+import statistics
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -55,23 +56,62 @@ RESULTS_DIR = Path(__file__).resolve().parent / "results"
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 MODULES = ("firewall_v1", "rate_limiter_v1", "dpi_v1")
 
+# Unique per-launch identifier so results from this run never overwrite a
+# previous run's files -- every launch of main_v1.py gets its own snapshot.
+RUN_ID = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+
+# Ever-growing, append-only master CSV living in THIS script's own
+# results/ folder (never merged with main_xdp.py's folder). One row per
+# test run (individual module or combined mode) -- this is the file to
+# open in pandas/Excel to compare runs/profiles over time. The per-run
+# JSON/CSV files stay as the detailed snapshot of a single run.
+MASTER_CSV = RESULTS_DIR / "master_results.csv"
+MASTER_FIELDNAMES = [
+    "run_id", "timestamp", "script", "stack", "mode", "module", "target",
+    "traffic_profile", "concurrent_users", "status", "throughput_mbps",
+    "ping_avg_ms", "ping_loss_pct", "cpu_softirq_pct", "cpu_context_switches",
+    "extra_metrics_json",
+]
+# Filenames stamped with a run_id look like "..._20260729_141530.json" --
+# never delete those during cleanup, only the master CSV and fixed-name
+# transient files (e.g. the raw per-module files written by the child
+# test scripts, which those scripts overwrite themselves on each launch).
+_RUN_ID_SUFFIX_RE = re.compile(r"_\d{8}_\d{6}\.(json|csv)$")
+# firewall_v1.py / dpi_v1.py / rate_limiter_v1.py each own an append-only
+# CSV (firewall_v1_<profile>.csv, etc.) that accumulates one row per
+# launch -- never delete those here either.
+_MODULE_CSV_RE = re.compile(r"^(firewall_v1|dpi_v1|rate_limiter_v1)_[a-z]+\.csv$")
+
+
+def _append_master_row(row: dict):
+    """Append one flattened row to master_results.csv (create with header
+    on first call). Safe to call every run: this file is additive only,
+    it is never truncated or rewritten."""
+    row = {**{k: None for k in MASTER_FIELDNAMES}, **row}
+    file_exists = MASTER_CSV.exists()
+    try:
+        with MASTER_CSV.open("a", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=MASTER_FIELDNAMES, extrasaction="ignore")
+            if not file_exists:
+                writer.writeheader()
+            writer.writerow(row)
+    except OSError as e:
+        print(f"[main_v1] ATTENTION : échec de l'ajout au master CSV ({e}).")
+
 
 def clean_results():
     removed = 0
+    kept = 0
     for path in RESULTS_DIR.glob("*"):
-        if path.is_file():
-            path.unlink()
-            removed += 1
-    print(f"[main_v1] Nettoyé {removed} fichier(s) dans {RESULTS_DIR}")
-
-
-def _traffic_label(choice: str) -> str:
-    return {
-        "1": "normal",
-        "2": "saturated",
-        "3": "malicious",
-        "4": "combined",
-    }.get(choice, "combined")
+        if not path.is_file():
+            continue
+        if path.name == MASTER_CSV.name or _RUN_ID_SUFFIX_RE.search(path.name) or _MODULE_CSV_RE.match(path.name):
+            kept += 1
+            continue
+        path.unlink()
+        removed += 1
+    print(f"[main_v1] Nettoyé {removed} fichier(s) dans {RESULTS_DIR} "
+          f"({kept} résultat(s) historique(s) conservé(s) : master CSV + runs précédents + CSV des modules)")
 
 
 def _parse_ping_stats(output: str) -> dict:
@@ -295,6 +335,11 @@ def _fetch_iptables_hit_counts() -> dict:
     # comes from `iptables -S -c` / `-L -v`). The previous regex never
     # matched, so every counter silently stayed at 0.
     counts = {"HTTP_PACKET": 0, "DPI_HTTP_SIG": 0, "DNS_PACKET": 0}
+    # Per-signature breakdown, same approach as dpi_v1.py's own
+    # _fetch_iptables_rule_hits() and matching the eBPF side's per-signature
+    # "detections" map -- only count the DROP rule per signature (not the
+    # paired LOG rule for the same match, which would double the count).
+    detections_by_signature = {name: 0 for name in DPI_SIGNATURES}
     res = subprocess.run(["sudo", "iptables-save", "-c"], capture_output=True, text=True)
     for line in res.stdout.splitlines():
         if "-A INPUT" not in line:
@@ -306,6 +351,11 @@ def _fetch_iptables_hit_counts() -> dict:
         for key in counts:
             if key in line:
                 counts[key] += packets
+        if "-j DROP" in line:
+            for name, payload in DPI_SIGNATURES.items():
+                if f"--string {payload}" in line:
+                    detections_by_signature[name] += packets
+    counts["DPI_HTTP_SIG_by_signature"] = detections_by_signature
     return counts
 
 
@@ -362,79 +412,151 @@ signal.signal(signal.SIGTERM, _handle_termination_signal)
 atexit.register(_safe_cleanup)
 
 
-def _build_traffic_plan(profile: str, choice: str):
-    profile = (profile or "simple").strip().lower()
-    choice = str(choice or "4")
-    plan = []
-
-    # NOTE: delay_s is a FIXED delay, deliberately NOT randomized. This
-    # traffic plan is meant to be replayed identically against every
-    # packet-filtering stack under comparison (netfilter/tc today, a
-    # future XDP/eBPF stack later). Randomizing per-request timing would
-    # make the stimulus itself different between comparison runs, which
-    # confounds any measured difference with noise in the traffic rather
-    # than the implementation under test. CONCURRENT_USERS is the only
-    # traffic-shape parameter meant to vary, and it's an explicit,
-    # controlled value set once per run rather than per-request jitter.
-    if profile == "simple":
-        plan.extend([
-            {"kind": "http", "cmd": ["curl", "-sS", "-m", "3", f"http://{SERVER_IP}:{HTTP_PORT}/"], "delay_s": 0.2},
-            {"kind": "dns", "cmd": ["dig", "google.com"], "delay_s": 0.3},
-            {"kind": "http", "cmd": ["curl", "-sS", "-m", "3", f"http://{SERVER_IP}:{HTTP_PORT}/"], "delay_s": 0.4},
-            {"kind": "dns", "cmd": ["dig", "google.com"], "delay_s": 0.3},
-        ])
-    elif profile == "saturated":
-        for _ in range(2):
-            plan.extend([
-                {"kind": "http", "cmd": ["curl", "-sS", "-m", "3", f"http://{SERVER_IP}:{HTTP_PORT}/"], "delay_s": 0.2},
-                {"kind": "dns", "cmd": ["dig", "google.com"], "delay_s": 0.2},
-                {"kind": "iperf", "cmd": ["iperf3", "-c", SERVER_IP, "-p", str(IPERF_PORT), "-t", "3", "-P", "2"], "delay_s": 0.3},
-            ])
-    else:
-        plan.extend([
-            {"kind": "http", "cmd": ["curl", "-sS", "-m", "3", f"http://{SERVER_IP}:{HTTP_PORT}/?probe=malicious_payload_test"], "delay_s": 0.2},
-            {"kind": "dns", "cmd": ["dig", "google.com"], "delay_s": 0.2},
-            {"kind": "http", "cmd": ["curl", "-sS", "-m", "3", f"http://{SERVER_IP}:{HTTP_PORT}/?probe=sqlmap"], "delay_s": 0.2},
-            {"kind": "http", "cmd": ["curl", "-sS", "-m", "3", f"http://{SERVER_IP}:{HTTP_PORT}/"], "delay_s": 0.4},
-        ])
-
-    if choice == "4":
-        plan.append({"kind": "iperf", "cmd": ["iperf3", "-c", SERVER_IP, "-p", str(IPERF_PORT), "-t", "4", "-P", "2"], "delay_s": 0.3})
-    return plan
-
-
-def _run_traffic_plan_once(plan):
-    for step in plan:
-        try:
-            subprocess.run(step["cmd"], capture_output=True, timeout=15)
-        except subprocess.TimeoutExpired:
-            print(f"[main_v1] ATTENTION : étape de trafic expirée : {' '.join(step['cmd'])}")
-        if step.get("delay_s"):
-            time.sleep(step["delay_s"])
-
-
-def _run_traffic_plan(plan, concurrent_users: int = 1):
-    """Run the traffic plan. With concurrent_users > 1, launch that many
-    independent copies of the plan at the same time in separate threads,
-    simulating several simultaneous real clients instead of one strict
-    sequential session. Each copy uses the same fixed delays (see
-    _build_traffic_plan) -- only the number of concurrent copies is a
-    controlled variable here, not the per-request timing.
-    """
-    if concurrent_users <= 1:
-        _run_traffic_plan_once(plan)
-        return
-    with ThreadPoolExecutor(max_workers=concurrent_users) as executor:
-        futures = [executor.submit(_run_traffic_plan_once, plan) for _ in range(concurrent_users)]
+def _run_concurrent(fn, args_list, max_workers):
+    """Same helper as firewall_v1.py / dpi_v1.py / main_xdp.py: fire fn(*args)
+    for each entry concurrently instead of sequentially when max_workers > 1."""
+    results = []
+    if max_workers <= 1:
+        for args in args_list:
+            results.append(fn(*args))
+        return results
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(fn, *args) for args in args_list]
         for future in as_completed(futures):
-            future.result()
+            results.append(future.result())
+    return results
+
+
+def _firewall_test_params(profile: str) -> dict:
+    """Mêmes valeurs que test() dans firewall_v1.py (et _firewall_test_params
+    dans main_xdp.py) : nombre de pings et de tentatives de connexion par
+    port, selon le profil."""
+    if profile == "saturated":
+        return {"ping_count": 10, "port_attempts": 5}
+    elif profile == "malicious":
+        return {"ping_count": 5, "port_attempts": 3}
+    return {"ping_count": 3, "port_attempts": 1}
+
+
+def _dpi_test_params(profile: str) -> dict:
+    """Mêmes valeurs que test() dans dpi_v1.py (et _dpi_test_params dans
+    main_xdp.py) : nombre de requêtes bénignes/malveillantes par
+    répétition, selon le profil."""
+    if profile == "saturated":
+        return {"benign_count": 4, "malicious_count": 2}
+    elif profile == "malicious":
+        return {"benign_count": 2, "malicious_count": 4}
+    return {"benign_count": 2, "malicious_count": 1}
+
+
+def _rate_limiter_profile_settings(profile: str) -> dict:
+    """Même mapping que get_profile_settings() dans rate_limiter_v1.py
+    (notation tc : rate/burst en mbit/k)."""
+    return {
+        "simple": {"rate": "8mbit", "burst": "32k", "duration": 4},
+        "saturated": {"rate": "2mbit", "burst": "16k", "duration": 8},
+        "malicious": {"rate": "1mbit", "burst": "8k", "duration": 6},
+    }.get(profile, {"rate": "8mbit", "burst": "32k", "duration": 4})
+
+
+def _run_pps_flood(server_ip: str, port: int, duration: int = 3) -> dict:
+    """Identique à _run_pps_flood dans firewall_v1.py / main_xdp.py : flood
+    SYN via hping3, mesuré côté client."""
+    cmd = ["sudo", "hping3", "-S", "-p", str(port), "--flood", "-c", "20000", server_ip]
+    raw_output = ""
+    proc = None
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(duration)
+        proc.send_signal(signal.SIGINT)
+        stdout, stderr = proc.communicate(timeout=3)
+        raw_output = stdout + stderr
+    except subprocess.TimeoutExpired:
+        if proc:
+            proc.terminate()
+            stdout, stderr = proc.communicate()
+            raw_output = stdout + stderr
+    except Exception as e:
+        raw_output = f"Erreur lors du pps_flood: {e}"
+    finally:
+        if proc and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    match = re.search(r"(\d+)\s+packets transmitted", raw_output)
+    packets = int(match.group(1)) if match else 0
+    pps = round(packets / duration, 2) if duration > 0 else 0.0
+    return {"pps": pps, "packets": packets, "raw": raw_output}
+
+
+def _run_curl_dpi(payload: str = None) -> bool:
+    """Mirrors dpi_v1.py's request generation: benign requests hit the bare
+    URL, malicious requests embed the attack signature as a URL query
+    param (?probe=...) -- matching the same iptables -m string DPI rules
+    used by the standalone dpi_v1.py test, so results are comparable."""
+    url = f"http://{SERVER_IP}:{HTTP_PORT}/"
+    if payload:
+        url += f"?probe={payload}"
+    try:
+        proc = subprocess.run(
+            ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-m", "3", url],
+            capture_output=True, text=True, timeout=10,
+        )
+        return proc.stdout.strip() == "200"
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return False
+
+
+def _run_iperf_mbps(duration: int = 4) -> dict:
+    """Mirrors main_xdp.py's _run_iperf_client: mbps plus retransmits/
+    lost_packets from iperf3's own JSON (previously discarded)."""
+    cmd = ["iperf3", "-c", SERVER_IP, "-p", str(IPERF_PORT), "-t", str(duration), "-J"]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=duration + 15)
+        data = json.loads(res.stdout)
+        end = data.get("end", {})
+        bits = end.get("sum_received", {}).get("bits_per_second", 0)
+        retransmits = end.get("sum_sent", {}).get("retransmits")
+        lost_packets = end.get("sum_received", {}).get("lost_packets")
+        return {"mbps": bits / 1_000_000, "retransmits": retransmits, "lost_packets": lost_packets}
+    except (subprocess.TimeoutExpired, OSError, ValueError, json.JSONDecodeError):
+        return {"mbps": 0.0, "retransmits": None, "lost_packets": None}
+
+
+def _aggregate_repeats(runs: list) -> dict:
+    """Identique à _aggregate_repeats dans main_xdp.py : moyenne/médiane/
+    écart-type par métrique numérique sur l'ensemble des répétitions, plus
+    les valeurs brutes de chaque répétition (clé 'runs') pour ne rien
+    perdre."""
+    if not runs:
+        return {"repeats_completed": 0, "runs": []}
+    keys = set()
+    for r in runs:
+        keys.update(r.keys())
+    aggregated = {"repeats_completed": len(runs), "runs": runs}
+    for key in sorted(keys):
+        values = [r[key] for r in runs if r.get(key) is not None]
+        numeric_values = [float(v) for v in values if isinstance(v, (int, float))]
+        if not numeric_values:
+            continue
+        aggregated[f"{key}_mean"] = statistics.mean(numeric_values)
+        aggregated[f"{key}_median"] = statistics.median(numeric_values)
+        aggregated[f"{key}_stdev"] = statistics.pstdev(numeric_values)
+    return aggregated
 
 
 def run_combined_mode():
     print("\n=== Mode combiné : firewall + DPI + rate limiter ===")
     _reset_network_state()
+    interface = os.environ.get("INTERFACE", "enp0s8")
 
     try:
+        # Règles firewall + DPI : appliquées UNE FOIS, comme setup() dans
+        # firewall_v1.py / dpi_v1.py. Le rate limiter, lui, est réappliqué à
+        # CHAQUE répétition plus bas -- exactement comme setup(iface) dans
+        # rate_limiter_v1.py -- donc pas de tc ici.
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", "22", "-j", "ACCEPT"])
         _run(["sudo", "ufw", "allow", "22/tcp"])
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "udp", "--dport", "53", "-j", "LOG", "--log-prefix", "DNS_PACKET: "])
@@ -442,12 +564,8 @@ def run_combined_mode():
         _run(["sudo", "ufw", "allow", "53/udp"])
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT), "-j", "LOG", "--log-prefix", "HTTP_PACKET: "])
         # NOTE: DPI signature/DROP rules must be inserted BEFORE the generic
-        # HTTP ACCEPT rule. iptables evaluates rules in order and stops at the
-        # first match, so a prior unconditional ACCEPT on dport 80 made the
-        # DPI DROP rules unreachable dead code. Use the same attack signatures
-        # as dpi_v1.py (instead of "GET /", which matches virtually every
-        # legitimate request and never dropped anything), so combined-mode
-        # detection is comparable to the standalone DPI test.
+        # HTTP ACCEPT rule (iptables stops at the first match). Same attack
+        # signatures as dpi_v1.py.
         for sig in ("malicious_payload_test", "sqlmap", "union select"):
             _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT),
                   "-m", "string", "--string", sig, "--algo", "bm", "--to", "256",
@@ -457,44 +575,104 @@ def run_combined_mode():
                   "-j", "DROP"])
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT), "-j", "ACCEPT"])
         _run(["sudo", "ufw", "allow", f"{HTTP_PORT}/tcp"])
-        _run(["sudo", "tc", "qdisc", "add", "dev", os.environ.get("INTERFACE", "enp0s8"), "root", "handle", "1:", "htb", "default", "30"])
-        _run(["sudo", "tc", "class", "add", "dev", os.environ.get("INTERFACE", "enp0s8"), "parent", "1:", "classid", "1:1", "htb", "rate", "1mbit"])
-        # NOTE: throughput is measured with iperf3 on IPERF_PORT below, so the
-        # tc filter must match that port. Filtering on HTTP_PORT here meant the
-        # reported throughput_mbps was never actually throttled.
-        _run([
-            "sudo", "tc", "filter", "add", "dev", os.environ.get("INTERFACE", "enp0s8"), "protocol", "ip", "parent", "1:0", "prio", "1", "u32",
-            "match", "ip", "dport", str(IPERF_PORT), "0xffff", "flowid", "1:1"
-        ])
-
         time.sleep(2)
-        print("\n=== Choisis le type de trafic à simuler ===")
-        print("1. Normal")
-        print("2. Saturé")
-        print("3. Malveillant")
-        print("4. Combiné")
-        choice = input("Select (1-4): ").strip() or "4"
 
-        traffic_plan = _build_traffic_plan(TRAFFIC_PROFILE, choice)
+        REPEATS = int(os.environ.get("REPEATS", "3"))
+        fw_params = _firewall_test_params(TRAFFIC_PROFILE)
+        dpi_params = _dpi_test_params(TRAFFIC_PROFILE)
+        rl_settings = _rate_limiter_profile_settings(TRAFFIC_PROFILE)
+
+        print(f"\n[main_v1] Mode combiné : {REPEATS} répétition(s), profil '{TRAFFIC_PROFILE}' "
+              f"(ping={fw_params['ping_count']}, tentatives/port={fw_params['port_attempts']}, "
+              f"bénignes={dpi_params['benign_count']}, malveillantes={dpi_params['malicious_count']}, "
+              f"limite débit={rl_settings['rate']})")
+
         cpu_before = _read_proc_stat()
-        _run_traffic_plan(traffic_plan, concurrent_users=CONCURRENT_USERS)
+        traffic_runs = []
 
-        try:
-            ping = subprocess.run(["ping", "-c", "3", SERVER_IP], capture_output=True, text=True, timeout=15)
-        except subprocess.TimeoutExpired:
-            print("[main_v1] ATTENTION : ping a expiré")
-            ping = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="timeout")
-        http = _run_curl_latency(f"http://{SERVER_IP}:{HTTP_PORT}/")
-        try:
-            iperf = subprocess.run(["iperf3", "-c", SERVER_IP, "-p", str(IPERF_PORT), "-t", "5", "-J"], capture_output=True, text=True, timeout=20)
-        except subprocess.TimeoutExpired:
-            print("[main_v1] ATTENTION : iperf3 a expiré")
-            iperf = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="timeout")
-        pps_probe = _run_pps_probe(SERVER_IP, IPERF_PORT, duration=3)
-        https_bypass_demo = _run_https_bypass_demo(SERVER_IP, HTTPS_PORT)
+        for i in range(REPEATS):
+            print(f"\n--- Répétition {i + 1}/{REPEATS} (combiné) ---")
+            m = {}
+
+            # -- Firewall : ping + port autorisé (80) / bloqué (23), mêmes
+            # valeurs que firewall_v1.py pour ce profil --
+            try:
+                ping_res = subprocess.run(["ping", "-c", str(fw_params["ping_count"]), SERVER_IP],
+                                           capture_output=True, text=True,
+                                           timeout=fw_params["ping_count"] * 2 + 10)
+            except subprocess.TimeoutExpired:
+                print(f"[main_v1] ATTENTION : ping a expiré (répétition {i + 1})")
+                ping_res = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="timeout")
+            ping_stats = _parse_ping_stats(ping_res.stdout)
+            m["ping_ok"] = ping_stats["packet_loss_pct"] is not None and ping_stats["packet_loss_pct"] < 100
+            m["ping_latency_ms"] = ping_stats["rtt_avg_ms"]
+            m["ping_loss_pct"] = ping_stats["packet_loss_pct"]
+            m["ping_jitter_ms"] = ping_stats["rtt_mdev_ms"]
+
+            def _check_port(port):
+                r = subprocess.run(["nc", "-z", "-v", "-w", "2", SERVER_IP, str(port)], capture_output=True, text=True)
+                return r.returncode == 0
+
+            allowed_results = _run_concurrent(_check_port, [(HTTP_PORT,) for _ in range(fw_params["port_attempts"])], CONCURRENT_USERS)
+            m["port_80_allowed"] = all(allowed_results) if allowed_results else False
+            blocked_results = _run_concurrent(_check_port, [(23,) for _ in range(fw_params["port_attempts"])], CONCURRENT_USERS)
+            m["port_23_blocked"] = not any(blocked_results) if blocked_results else True
+
+            # pps flood : une seule fois, à la dernière répétition, comme
+            # firewall_v1.py / main_xdp.py -- pas à chaque répétition, pour
+            # rester comparable quel que soit REPEATS.
+            if i == REPEATS - 1 and TRAFFIC_PROFILE in ("saturated", "malicious") and shutil.which("hping3"):
+                print("[main_v1] Flood SYN (hping3) sur port bloqué 23 (mesure pps)...")
+                pps_flood = _run_pps_flood(SERVER_IP, 23, duration=3)
+                m["pps_flood_pps"] = pps_flood["pps"]
+                m["pps_flood_packets"] = pps_flood["packets"]
+
+            # -- DPI : requêtes bénignes + malveillantes, mêmes valeurs que
+            # dpi_v1.py pour ce profil, taux de succès HTTP global --
+            benign_args = [(None,) for _ in range(dpi_params["benign_count"])]
+            malicious_args = [(payload,) for _ in range(dpi_params["malicious_count"]) for payload in DPI_SIGNATURES.values()]
+            all_http = _run_concurrent(_run_curl_dpi, benign_args + malicious_args, CONCURRENT_USERS)
+            m["http_success_rate"] = sum(1 for r in all_http if r) / len(all_http) if all_http else 0.0
+            m["http_requests_total"] = len(all_http)
+
+            # -- Rate limiter : débit avant/après, tc réappliqué à CHAQUE
+            # répétition comme setup(iface) dans rate_limiter_v1.py (donc la
+            # toute première mesure "avant" de la répétition 1 est sans
+            # limite ; les suivantes héritent de la limite laissée par la
+            # répétition précédente, comme côté rate_limiter_v1.py) --
+            before_result = _run_iperf_mbps(rl_settings["duration"])
+            before_mbps = before_result["mbps"]
+            m["before_limit_mbps"] = before_mbps
+            m["before_limit_retransmits"] = before_result["retransmits"]
+            m["before_limit_lost_packets"] = before_result["lost_packets"]
+            _run(["sudo", "tc", "qdisc", "del", "dev", interface, "root"], critical=False)
+            _run(["sudo", "tc", "qdisc", "add", "dev", interface, "root", "handle", "1:", "htb", "default", "30"])
+            _run(["sudo", "tc", "class", "add", "dev", interface, "parent", "1:", "classid", "1:1", "htb",
+                  "rate", rl_settings["rate"], "ceil", rl_settings["rate"],
+                  "burst", rl_settings["burst"], "cburst", rl_settings["burst"]])
+            _run(["sudo", "tc", "filter", "add", "dev", interface, "protocol", "ip", "parent", "1:0", "prio", "1", "u32",
+                  "match", "ip", "dport", str(IPERF_PORT), "0xffff", "flowid", "1:1"])
+            after_result = _run_iperf_mbps(rl_settings["duration"])
+            after_mbps = after_result["mbps"]
+            m["after_limit_mbps"] = after_mbps
+            m["after_limit_retransmits"] = after_result["retransmits"]
+            m["after_limit_lost_packets"] = after_result["lost_packets"]
+            m["throughput_mbps"] = after_mbps  # conservé pour compat. des lecteurs existants
+            m["reduction_mbps"] = (before_mbps - after_mbps) if before_mbps is not None and after_mbps is not None else None
+
+            pps_probe = _run_pps_probe(SERVER_IP, IPERF_PORT, duration=3)
+            m["pps_probe_pps"] = pps_probe.get("pps")
+
+            traffic_runs.append(m)
+
         cpu_after = _read_proc_stat()
-        # NOTE: avoid shell=True with a piped shell string (see dpi_v1.py for
-        # the same fix) -- run dmesg directly and filter in Python instead.
+        cpu_stats = _cpu_deltas(cpu_before, cpu_after)
+        aggregated_metrics = _aggregate_repeats(traffic_runs)
+
+        https_bypass_demo = _run_https_bypass_demo(SERVER_IP, HTTPS_PORT)
+        iptables_hits = _fetch_iptables_hit_counts()
+        # NOTE: avoid shell=True with a piped shell string -- run dmesg
+        # directly and filter in Python instead.
         try:
             dmesg = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=10)
             dmesg_lines = dmesg.stdout.splitlines()
@@ -505,65 +683,47 @@ def run_combined_mode():
             if "[HTTP_PACKET" in line or "[DNS_PACKET" in line or "DPI_HTTP_SIG" in line
         ][-20:]
 
-        ping_stats = _parse_ping_stats(ping.stdout)
-        http_summary = "OK" if http["http_code"] == 200 else f"FAIL ({http['returncode']})"
-        iperf_stats = _parse_iperf_json(iperf.stdout)
-        iptables_hits = _fetch_iptables_hit_counts()
-        cpu_stats = _cpu_deltas(cpu_before, cpu_after)
-        log_lines = matching_log_lines
-
         report = {
             "stack": STACK,
             "timestamp": datetime.datetime.now().isoformat(),
             "target": SERVER_IP,
-            "interface": os.environ.get("INTERFACE", "enp0s8"),
-            "traffic_choice": choice,
-            "traffic_label": _traffic_label(choice),
+            "interface": interface,
             "traffic_profile": TRAFFIC_PROFILE,
+            "repeats": REPEATS,
+            "repeats_completed": len(traffic_runs),
             "concurrent_users": CONCURRENT_USERS,
-            "controls": {"firewall": "active", "dpi": "active", "rate_limiter": "1mbit"},
-            "metrics": {
-                "ping_avg_ms": ping_stats.get("rtt_avg_ms"),
-                "ping_loss_pct": ping_stats.get("packet_loss_pct"),
-                "http_status": http_summary,
-                "http_code": http.get("http_code"),
-                "http_time_total_s": http.get("time_total_s"),
-                "throughput_mbps": iperf_stats.get("mbps"),
-                "throughput_retransmits": iperf_stats.get("retransmits"),
-                "throughput_lost_packets": iperf_stats.get("lost_packets"),
-                "pps_probe": pps_probe,
-                "kernel_log_count": len(log_lines),
-                "iptables_hits": iptables_hits,
-                "cpu": cpu_stats,
-                "https_bypass_demo": https_bypass_demo,
-            },
+            "controls": {"firewall": "active", "dpi": "active", "rate_limiter": rl_settings["rate"]},
+            "metrics": aggregated_metrics,
+            "cpu": cpu_stats,
+            "iptables_hits": iptables_hits,
+            "kernel_log_count": len(matching_log_lines),
+            "https_bypass_demo": https_bypass_demo,
             "environment": _capture_environment(),
         }
-        out_file = RESULTS_DIR / f"combined_{TRAFFIC_PROFILE}.json"
+        out_file = RESULTS_DIR / f"combined_{TRAFFIC_PROFILE}_{RUN_ID}.json"
         out_file.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(f"[main_v1] JSON combiné sauvegardé : {out_file}")
 
-        # CSV export: one flat row per run, same column-naming convention as
-        # firewall_v1.py / dpi_v1.py / rate_limiter_v1.py (see parameters.md),
-        # so all 4 modules' CSVs can be concatenated for analysis in
-        # Excel/pandas without renaming columns first.
-        csv_file = RESULTS_DIR / f"combined_{TRAFFIC_PROFILE}.csv"
+        # CSV export : mêmes colonnes communes que le mode combiné de
+        # main_xdp.py (module, stack, target, traffic_profile, repeats,
+        # repeats_completed, concurrent_users, cpu_softirq_pct,
+        # cpu_context_switches, status), métriques spécifiques compactées
+        # dans extra_metrics_json -- pour que les deux stacks se
+        # concatènent sans renommage de colonnes.
+        csv_file = RESULTS_DIR / f"combined_{TRAFFIC_PROFILE}_{RUN_ID}.csv"
         csv_row = {
+            "module": "combined",
             "stack": report["stack"],
-            "module": "main_v1_combined",
             "target": report["target"],
             "traffic_profile": report["traffic_profile"],
+            "repeats": report["repeats"],
+            "repeats_completed": report["repeats_completed"],
             "concurrent_users": report["concurrent_users"],
             "interface": report["interface"],
-            "ping_avg_ms": report["metrics"]["ping_avg_ms"],
-            "ping_loss_pct": report["metrics"]["ping_loss_pct"],
-            "http_status": report["metrics"]["http_status"],
-            "throughput_mbps": report["metrics"]["throughput_mbps"],
-            "pps_probe_pps": pps_probe.get("pps"),
-            "kernel_log_count": report["metrics"]["kernel_log_count"],
-            "https_bypass_ran": https_bypass_demo.get("ran"),
             "cpu_softirq_pct": cpu_stats.get("softirq_pct"),
             "cpu_context_switches": cpu_stats.get("context_switches"),
-            "kernel": report["environment"].get("kernel"),
+            "status": "ok",
+            "extra_metrics_json": json.dumps(aggregated_metrics, ensure_ascii=False),
         }
         file_exists = csv_file.exists()
         with csv_file.open("a", newline="", encoding="utf-8") as fh:
@@ -571,28 +731,47 @@ def run_combined_mode():
             if not file_exists:
                 writer.writeheader()
             writer.writerow(csv_row)
-        print(f"[main_v1] CSV combiné mis à jour : {csv_file}")
+        print(f"[main_v1] CSV combiné sauvegardé : {csv_file}")
+
+        _append_master_row({
+            "run_id": RUN_ID,
+            "timestamp": report["timestamp"],
+            "script": "main_v1",
+            "stack": report["stack"],
+            "mode": "combined",
+            "module": "combined",
+            "target": report["target"],
+            "traffic_profile": report["traffic_profile"],
+            "concurrent_users": report["concurrent_users"],
+            "status": "ok",
+            "throughput_mbps": aggregated_metrics.get("throughput_mbps_mean"),
+            "ping_avg_ms": aggregated_metrics.get("ping_latency_ms_mean"),
+            "ping_loss_pct": aggregated_metrics.get("ping_loss_pct_mean"),
+            "cpu_softirq_pct": cpu_stats.get("softirq_pct"),
+            "cpu_context_switches": cpu_stats.get("context_switches"),
+            "extra_metrics_json": json.dumps(aggregated_metrics, ensure_ascii=False),
+        })
+        print(f"[main_v1] Ligne ajoutée au master CSV : {MASTER_CSV}")
 
         print("\n=== Résumé des résultats combinés ===")
-        print(f"Traffic profile : {TRAFFIC_PROFILE}")
-        print(f"Traffic choice  : {choice} ({_traffic_label(choice)})")
-        print(f"Concurrent users: {CONCURRENT_USERS}")
-        print(f"Firewall        : enabled")
-        print(f"DPI             : enabled")
-        print(f"Rate limiter    : 1mbit")
-        print(f"Ping average    : {ping_stats.get('rtt_avg_ms', 'unknown')} ms")
-        print(f"Ping packet loss: {ping_stats.get('packet_loss_pct', 'unknown')} %")
-        print(f"HTTP result     : {http_summary}")
-        print(f"HTTP latency    : {http.get('time_total_s', 'unknown')} s")
-        print(f"Throughput      : {iperf_stats.get('mbps', 'unknown')} Mbps")
-        print(f"Throughput retransmits: {iperf_stats.get('retransmits', 'unknown')}")
-        print(f"Kernel logs     : {len(log_lines)} matching lines")
-        print(f"iptables hits   : {iptables_hits}")
-        print(f"pps (UDP probe) : {pps_probe.get('pps', 'unknown')}")
-        print(f"HTTPS bypass demo: {'ran' if https_bypass_demo.get('ran') else 'skipped (' + str(https_bypass_demo.get('reason')) + ')'}")
-        print(f"CPU softirq %   : {cpu_stats.get('softirq_pct', 'unknown')}")
-        print(f"Context switches: {cpu_stats.get('context_switches', 'unknown')}")
-        print(f"Report file     : {out_file}\n")
+        print(f"Traffic profile     : {TRAFFIC_PROFILE}")
+        print(f"Répétitions         : {len(traffic_runs)}/{REPEATS}")
+        print(f"Concurrent users    : {CONCURRENT_USERS}")
+        print(f"Firewall            : enabled")
+        print(f"DPI                 : enabled")
+        print(f"Rate limiter        : {rl_settings['rate']}")
+        print(f"Ping moyen          : {aggregated_metrics.get('ping_latency_ms_mean', 'unknown')} ms")
+        print(f"Ping perte moyenne  : {aggregated_metrics.get('ping_loss_pct_mean', 'unknown')} %")
+        print(f"HTTP taux de succès : {aggregated_metrics.get('http_success_rate_mean', 'unknown')}")
+        print(f"Débit avant limite  : {aggregated_metrics.get('before_limit_mbps_mean', 'unknown')} Mbps")
+        print(f"Débit après limite  : {aggregated_metrics.get('after_limit_mbps_mean', 'unknown')} Mbps")
+        print(f"pps (sondage UDP)   : {aggregated_metrics.get('pps_probe_pps_mean', 'unknown')}")
+        print(f"Kernel logs         : {len(matching_log_lines)} lignes correspondantes")
+        print(f"iptables hits       : {iptables_hits}")
+        print(f"HTTPS bypass demo   : {'ran' if https_bypass_demo.get('ran') else 'skipped (' + str(https_bypass_demo.get('reason')) + ')'}")
+        print(f"CPU softirq %       : {cpu_stats.get('softirq_pct', 'unknown')}")
+        print(f"Context switches    : {cpu_stats.get('context_switches', 'unknown')}")
+        print(f"Report file         : {out_file}\n")
 
     finally:
         _safe_cleanup()
@@ -660,7 +839,7 @@ if __name__ == "__main__":
         if mode == "combined":
             returncode = run_combined_mode()
             summary["combined"] = {"status": "ok" if returncode == 0 else "failed", "returncode": returncode}
-            summary_file = RESULTS_DIR / "summary_combined.json"
+            summary_file = RESULTS_DIR / f"summary_combined_{RUN_ID}.json"
             try:
                 summary_file.write_text(json.dumps(summary, indent=2), encoding="utf-8")
                 print(f"\n[main_v1] Résumé combiné sauvegardé dans {summary_file}")
@@ -696,7 +875,29 @@ if __name__ == "__main__":
                 summary[module] = {"status": "failed", "returncode": r.returncode}
                 print(f"[main_v1] {module} a échoué (code={r.returncode}), on continue...")
 
-        summary_file = RESULTS_DIR / f"summary_{TRAFFIC_PROFILE}.json"
+            data = summary[module]
+            extra = {k: v for k, v in data.items()
+                     if k not in {"stack", "target", "traffic_profile", "cpu"}} if isinstance(data, dict) else {}
+            _append_master_row({
+                "run_id": RUN_ID,
+                "timestamp": datetime.datetime.now().isoformat(),
+                "script": "main_v1",
+                "stack": data.get("stack", STACK) if isinstance(data, dict) else STACK,
+                "mode": "individual",
+                "module": module,
+                "target": data.get("target", SERVER_IP) if isinstance(data, dict) else SERVER_IP,
+                "traffic_profile": TRAFFIC_PROFILE,
+                "concurrent_users": data.get("concurrent_users") if isinstance(data, dict) else None,
+                "status": data.get("status", "ok") if isinstance(data, dict) else "failed",
+                "throughput_mbps": extra.get("throughput_mbps"),
+                "ping_avg_ms": extra.get("ping_avg_ms"),
+                "ping_loss_pct": extra.get("ping_loss_pct"),
+                "cpu_softirq_pct": (data.get("cpu") or {}).get("softirq_pct") if isinstance(data, dict) else None,
+                "cpu_context_switches": (data.get("cpu") or {}).get("context_switches") if isinstance(data, dict) else None,
+                "extra_metrics_json": json.dumps(extra, ensure_ascii=False),
+            })
+
+        summary_file = RESULTS_DIR / f"summary_{TRAFFIC_PROFILE}_{RUN_ID}.json"
         try:
             summary_file.write_text(json.dumps(summary, indent=2), encoding="utf-8")
             print(f"\n[main_v1] Résumé global sauvegardé dans {summary_file}")
@@ -707,14 +908,14 @@ if __name__ == "__main__":
         # line up in a spreadsheet), any module-specific metrics compacted
         # into a single "extra_metrics_json" column so nothing is lost while
         # keeping the file simple to open/filter/pivot in Excel or pandas.
-        master_csv = RESULTS_DIR / f"summary_{TRAFFIC_PROFILE}.csv"
+        run_summary_csv = RESULTS_DIR / f"summary_{TRAFFIC_PROFILE}_{RUN_ID}.csv"
         common_keys = ["stack", "target", "traffic_profile", "repeats", "concurrent_users", "cpu"]
         heavy_keys_to_exclude_from_extra = {
             "http_requests", "ping_stats", "stateful_rules_sample", "capture_files",
             "before_details", "after_details", "tc_qdisc", "json",
         }
         try:
-          with master_csv.open("w", newline="", encoding="utf-8") as fh:
+          with run_summary_csv.open("w", newline="", encoding="utf-8") as fh:
             writer = csv.DictWriter(fh, fieldnames=["module", "stack", "target", "traffic_profile",
                                                      "repeats", "concurrent_users", "cpu_softirq_pct",
                                                      "cpu_context_switches", "status", "extra_metrics_json"])
@@ -744,7 +945,8 @@ if __name__ == "__main__":
         except OSError as e:
             print(f"[main_v1] ATTENTION : échec de l'écriture du CSV consolidé ({e}).")
         else:
-            print(f"[main_v1] CSV consolidé sauvegardé dans {master_csv}")
+            print(f"[main_v1] CSV consolidé (ce run) sauvegardé dans {run_summary_csv}")
+            print(f"[main_v1] Master CSV (historique, tous les runs) : {MASTER_CSV}")
         print("\n=== Tous les tests v1 terminés ===")
     except SystemExit:
         raise
