@@ -79,31 +79,36 @@ Les fichiers CSV utilisent un schéma commun entre les deux stacks pour permettr
 
 Le projet collecte des métriques fonctionnelles et de performance pour comparer les deux stacks.
 
-### Commun aux deux stacks
+### Mesures communes à `netfilter_tc` et `xdp_ebpf`
 
 - `stack` : `netfilter_tc` ou `xdp_ebpf`
-- `cpu_softirq_pct` : part du temps CPU en softirq
-- `cpu_context_switches` : nombre de changements de contexte
 - `traffic_profile` : profil de trafic testé (`simple`, `saturated`, `malicious`)
 - `concurrent_users` : nombre d'utilisateurs simulés simultanément
+- `cpu_softirq_pct` : part du temps CPU passé en softirq
+- `cpu_context_switches` : nombre total de changements de contexte
+- `throughput_mbps` : débit observé par iperf3 (quand applicable)
+- `extra_metrics_json` : métriques spécifiques conservées côté résultat pour chaque module
 
-### Mesures principales côté `netfilter_tc`
+### Mesures spécifiques à `netfilter_tc`
+
+Ces métriques viennent de sondes côté client et d'iptables/`tc`.
 
 - `ping_latency_ms` / `ping_loss_pct` : latence et perte ICMP
-- `http_success_rate` : taux de réussite HTTP dans les tests DPI
-- `allowed_port_80_ratio` / `blocked_port_23_ratio` : validation de la politique de firewall
-- `before_limit_mbps` / `after_limit_mbps` : débit avant et après application du rate limiter
+- `http_success_rate` : taux de requêtes HTTP qui ont réussi
+- `port_80_allowed` / `port_23_blocked` : validation des règles de firewall
+- `before_limit_mbps` / `after_limit_mbps` : débit mesuré avant et après application du rate limiter
 - `pps_flood_pps` / `pps_probe_pps` : capacité en paquets par seconde sur petit paquet
-- `detected_count` : nombre de détections DPI
-- `kernel_log_count` : compte des logs liés à la DPI
-- `https_bypass_ran` : démonstration de contournement HTTPS
+- `iptables_hits` : compteurs des règles iptables liées à la DPI
+- `kernel_log_count` : nombre d'occurrences de logs DPI dans `dmesg`
+- `https_bypass_demo` : démonstration de contournement HTTPS (test facultatif)
 
-### Mesures principales côté `xdp_ebpf`
+### Mesures spécifiques à `xdp_ebpf`
 
-- `attach_mode` : `native` ou `generic (SKB)` pour l'attache XDP
-- compteurs BPF noyau : paquets passés, paquets bloqués, détections par signature, paquets limités, octets passés
-- `throughput_mbps` : débit observé pour le module testé
-- `extra_metrics_json` : données spécifiques de chaque programme XDP
+Ces métriques sont liées à l'attache XDP et aux compteurs BPF noyau.
+
+- `attach_mode` : `native` ou `generic (SKB)` selon le support de la carte
+- compteurs BPF noyau (`stats`, `dpi_stats`, `rl_stats`, `detections`) : paquets passés, paquets bloqués, détections DPI, paquets limités, octets passés
+- `kernel_metrics` ou `extra_metrics_json` : lecture des compteurs en mémoire depuis le programme eBPF
 
 ## Ce que compare le projet
 
