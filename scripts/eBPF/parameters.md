@@ -53,16 +53,10 @@ La différence est **où** et **à quel moment** dans le chemin réseau :
 ```bash
 cd scripts/eBPF
 make
-sudo SERVER_IP=10.0.0.2 INTERFACE=enp0s8 TRAFFIC_PROFILE=simple python3 main_xdp.py
+sudo SERVER_IP=10.0.0.2 INTERFACE=enp0s8 python3 main_xdp.py
 ```
 
-ou en argument positionnel :
-
-```bash
-cd scripts/eBPF
-make
-sudo python3 main_xdp.py 10.0.0.2 enp0s8 simple
-```
+Le script demandera ensuite de choisir un profil de trafic si `TRAFFIC_PROFILE` n'est pas défini.
 
 ## Comparaison avec netfilter/tc
 
