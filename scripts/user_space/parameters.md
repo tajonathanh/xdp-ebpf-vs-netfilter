@@ -56,7 +56,13 @@ Chaque profil contrôle :
 Pour lancer un test avec des paramètres explicites :
 
 ```bash
-SERVER_IP=10.0.0.2 HTTP_PORT=80 IPERF_PORT=5201 TRAFFIC_PROFILE=saturated REPEATS=3 CONCURRENT_USERS=2 INTERFACE=enp0s8 python3 main_v1.py
+SERVER_IP=10.0.0.2 HTTP_PORT=80 IPERF_PORT=5201 TRAFFIC_PROFILE=saturated REPEATS=3 CONCURRENT_USERS=2 INTERFACE=enp0s8 python3 main_v1.py 10.0.0.2 enp0s8
+```
+
+`main_v1.py` accepte désormais :
+
+```bash
+python3 main_v1.py <SERVER_IP> <INTERFACE>
 ```
 
 ## Notes de comparaison

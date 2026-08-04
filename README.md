@@ -33,11 +33,12 @@ L'objectif est de mesurer la même logique de protection sur les deux piles, ave
 
 ```bash
 cd scripts/user_space
-python3 main_v1.py <SERVER_IP> <TRAFFIC_PROFILE>
+python3 main_v1.py <SERVER_IP> <INTERFACE>
 ```
 
 - `SERVER_IP` : adresse IP du serveur de test.
-- `TRAFFIC_PROFILE` : `simple`, `saturated`, ou `malicious`.
+- `INTERFACE` : interface réseau utilisée par les modules.
+- `TRAFFIC_PROFILE` : `simple`, `saturated`, ou `malicious`. Si la variable d'environnement `TRAFFIC_PROFILE` n'est pas définie, le script vous demandera de choisir un profil.
 
 ### 2. Stack XDP/eBPF
 
@@ -49,6 +50,7 @@ sudo python3 main_xdp.py <SERVER_IP> <INTERFACE>
 
 - `SERVER_IP` : adresse IP du pair de test.
 - `INTERFACE` : interface réseau sur laquelle attacher le hook XDP.
+- `TRAFFIC_PROFILE` : `simple`, `saturated`, ou `malicious`. Ce profil est sélectionné interactivement par le script.
 
 `main_xdp.py` vérifie le support XDP/noyau, charge l'objet `.o`, configure les maps, exécute le plan de trafic, lit les compteurs, puis détache proprement le hook.
 

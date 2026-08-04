@@ -13,8 +13,35 @@ from pathlib import Path
 # See firewall_v1.py for the rationale.
 STACK = "netfilter_tc"
 
-SERVER_IP = os.environ.get("SERVER_IP", "10.0.0.2")
+
+def _get_server_ip():
+    if len(sys.argv) > 1:
+        return sys.argv[1]
+    return os.environ.get("SERVER_IP", "10.0.0.2")
+
+
+def _get_interface():
+    if len(sys.argv) > 2:
+        return sys.argv[2]
+    return os.environ.get("INTERFACE", "enp0s8")
+
+
+def _get_profile():
+    env_profile = os.environ.get("TRAFFIC_PROFILE", "").strip().lower()
+    if env_profile:
+        return env_profile
+    print("Choisissez le profil de trafic :")
+    print("  1) simple")
+    print("  2) saturated")
+    print("  3) malicious")
+    choice = input("Votre choix [1/2/3] : ").strip().lower()
+    mapping = {"1": "simple", "simple": "simple", "2": "saturated", "saturated": "saturated", "3": "malicious", "malicious": "malicious"}
+    return mapping.get(choice, "simple")
+
+
+SERVER_IP = _get_server_ip()
 IPERF_PORT = int(os.environ.get("IPERF_PORT", "5201"))
+INTERFACE = _get_interface()
 # Number of independent, simultaneous iperf3 client processes launched
 # against the same server:port. This is deliberately separate from
 # iperf3's own "-P" parallel-streams flag: "-P" opens multiple TCP streams
@@ -24,9 +51,8 @@ IPERF_PORT = int(os.environ.get("IPERF_PORT", "5201"))
 # WITHOUT the `-1`/`--one-off` flag so it can accept concurrent clients
 # (see parameters.md).
 CONCURRENT_USERS = int(os.environ.get("CONCURRENT_USERS", "1"))
-TRAFFIC_PROFILE = os.environ.get("TRAFFIC_PROFILE", "simple").strip().lower()
+TRAFFIC_PROFILE = _get_profile()
 REPEATS = int(os.environ.get("REPEATS", "3"))
-DEFAULT_INTERFACE = os.environ.get("INTERFACE", "enp0s8")
 RESULTS_FILE = Path(__file__).resolve().with_name("results") / f"rate_limiter_v1_{TRAFFIC_PROFILE}.json"
 CSV_FILE = RESULTS_FILE.with_suffix('.csv')
 RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -175,9 +201,7 @@ def clean_previous_results():
 
 
 def get_interface():
-    if len(sys.argv) > 1:
-        return sys.argv[1]
-    return os.environ.get("INTERFACE", DEFAULT_INTERFACE)
+    return INTERFACE
 
 
 def get_profile_settings(profile: str) -> dict:

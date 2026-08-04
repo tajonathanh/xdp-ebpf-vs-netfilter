@@ -18,15 +18,41 @@ from pathlib import Path
 # comparison script can group/diff runs purely on this field.
 STACK = "netfilter_tc"
 
-SERVER_IP = os.environ.get("SERVER_IP", "10.0.0.2")
+
+def _get_server_ip():
+    if len(sys.argv) > 1:
+        return sys.argv[1]
+    return os.environ.get("SERVER_IP", "10.0.0.2")
+
+
+def _get_interface():
+    if len(sys.argv) > 2:
+        return sys.argv[2]
+    return os.environ.get("INTERFACE", "enp0s8")
+
+
+def _get_profile():
+    env_profile = os.environ.get("TRAFFIC_PROFILE", "").strip().lower()
+    if env_profile:
+        return env_profile
+    print("Choisissez le profil de trafic :")
+    print("  1) simple")
+    print("  2) saturated")
+    print("  3) malicious")
+    choice = input("Votre choix [1/2/3] : ").strip().lower()
+    mapping = {"1": "simple", "simple": "simple", "2": "saturated", "saturated": "saturated", "3": "malicious", "malicious": "malicious"}
+    return mapping.get(choice, "simple")
+
+
+SERVER_IP = _get_server_ip()
+INTERFACE = _get_interface()
+TRAFFIC_PROFILE = _get_profile()
 # Number of simulated simultaneous clients probing the firewall. >1 fires
 # the port checks concurrently instead of one after another, which is a
 # closer approximation of real multi-client traffic than a strict
 # sequential loop.
 CONCURRENT_USERS = int(os.environ.get("CONCURRENT_USERS", "1"))
-TRAFFIC_PROFILE = os.environ.get("TRAFFIC_PROFILE", "simple").strip().lower()
 REPEATS = int(os.environ.get("REPEATS", "3"))
-DEFAULT_INTERFACE = os.environ.get("INTERFACE", "enp0s8")
 RESULTS_FILE = Path(__file__).resolve().with_name("results") / f"firewall_v1_{TRAFFIC_PROFILE}.json"
 CSV_FILE = RESULTS_FILE.with_suffix('.csv')
 RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -276,7 +302,7 @@ def setup():
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", "80", "-m", "conntrack", "--ctstate", "NEW", "-m", "limit", "--limit", "20/min", "--limit-burst", "10", "-j", "ACCEPT"])
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", "80", "-m", "conntrack", "--ctstate", "NEW", "-j", "DROP"])
 
-    print(f"[firewall_v1] Règles stateful appliquées pour le profil {TRAFFIC_PROFILE} sur {DEFAULT_INTERFACE}")
+print(f"[firewall_v1] Règles stateful appliquées pour le profil {TRAFFIC_PROFILE} sur {INTERFACE}")
 
 
 def _parse_ping_latency(output):
@@ -381,7 +407,7 @@ def test():
         "target": SERVER_IP,
         "traffic_profile": TRAFFIC_PROFILE,
         "repeats": REPEATS,
-        "interface": DEFAULT_INTERFACE,
+        "interface": INTERFACE,
         "policy": "stateful-drop-by-default",
         "concurrent_users": CONCURRENT_USERS,
         "ping_ok": len(ping_latencies) > 0,

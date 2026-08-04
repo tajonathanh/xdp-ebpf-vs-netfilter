@@ -33,10 +33,14 @@ def get_server_ip():
     return os.environ.get("SERVER_IP", "10.0.0.2")
 
 
-def get_profile():
+def get_interface():
     if len(sys.argv) > 2:
-        return sys.argv[2].strip().lower()
-    env_profile = os.environ.get("TRAFFIC_PROFILE", "simple").strip().lower()
+        return sys.argv[2]
+    return os.environ.get("INTERFACE", "enp0s8")
+
+
+def get_profile():
+    env_profile = os.environ.get("TRAFFIC_PROFILE", "").strip().lower()
     if env_profile:
         return env_profile
     print("Choisissez le profil de trafic :")
@@ -49,6 +53,7 @@ def get_profile():
 
 
 SERVER_IP = get_server_ip()
+INTERFACE = get_interface()
 TRAFFIC_PROFILE = get_profile()
 IPERF_PORT = os.environ.get("IPERF_PORT", "5201")
 HTTP_PORT = os.environ.get("HTTP_PORT", "80")
@@ -370,7 +375,7 @@ def _reset_network_state():
     reset_cmds = [
         ["sudo", "iptables", "-F"],
         ["sudo", "ufw", "--force", "reset"],
-        ["sudo", "tc", "qdisc", "del", "dev", os.environ.get("INTERFACE", "enp0s8"), "root"],
+        ["sudo", "tc", "qdisc", "del", "dev", INTERFACE, "root"],
     ]
     for cmd in reset_cmds:
         try:
@@ -550,7 +555,7 @@ def _aggregate_repeats(runs: list) -> dict:
 def run_combined_mode():
     print("\n=== Mode combiné : firewall + DPI + rate limiter ===")
     _reset_network_state()
-    interface = os.environ.get("INTERFACE", "enp0s8")
+    interface = INTERFACE
 
     try:
         # Règles firewall + DPI : appliquées UNE FOIS, comme setup() dans
@@ -856,8 +861,9 @@ if __name__ == "__main__":
             _reset_network_state()
             REPEATS = os.environ.get("REPEATS", "3")
             env = {**os.environ, "SERVER_IP": SERVER_IP,
-                   "IPERF_PORT": IPERF_PORT, "HTTP_PORT": HTTP_PORT,
-                   "TRAFFIC_PROFILE": TRAFFIC_PROFILE, "REPEATS": REPEATS}
+                   "INTERFACE": INTERFACE, "IPERF_PORT": IPERF_PORT,
+                   "HTTP_PORT": HTTP_PORT, "TRAFFIC_PROFILE": TRAFFIC_PROFILE,
+                   "REPEATS": REPEATS}
             command = ["sudo", "env"]
             for key, value in env.items():
                 command.append(f"{key}={value}")

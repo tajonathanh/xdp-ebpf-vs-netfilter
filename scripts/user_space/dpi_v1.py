@@ -19,7 +19,27 @@ from typing import Optional
 # point even after XDP is introduced elsewhere in the stack.
 STACK = "netfilter_tc"
 
-SERVER_IP = os.environ.get("SERVER_IP", "10.0.0.2")
+
+def _get_server_ip():
+    if len(sys.argv) > 1:
+        return sys.argv[1]
+    return os.environ.get("SERVER_IP", "10.0.0.2")
+
+
+def _get_profile():
+    env_profile = os.environ.get("TRAFFIC_PROFILE", "").strip().lower()
+    if env_profile:
+        return env_profile
+    print("Choisissez le profil de trafic :")
+    print("  1) simple")
+    print("  2) saturated")
+    print("  3) malicious")
+    choice = input("Votre choix [1/2/3] : ").strip().lower()
+    mapping = {"1": "simple", "simple": "simple", "2": "saturated", "saturated": "saturated", "3": "malicious", "malicious": "malicious"}
+    return mapping.get(choice, "simple")
+
+
+SERVER_IP = _get_server_ip()
 HTTP_PORT = int(os.environ.get("HTTP_PORT", "80"))
 # Optional: only used by the HTTPS bypass demo below. Requires a TLS
 # listener on the remote server (see parameters.md "Requirements for the
@@ -31,7 +51,7 @@ HTTPS_PORT = int(os.environ.get("HTTPS_PORT", "8443"))
 # closer approximation of real multi-user traffic than a strict sequential
 # loop with fixed sleeps.
 CONCURRENT_USERS = int(os.environ.get("CONCURRENT_USERS", "1"))
-TRAFFIC_PROFILE = os.environ.get("TRAFFIC_PROFILE", "simple").strip().lower()
+TRAFFIC_PROFILE = _get_profile()
 REPEATS = int(os.environ.get("REPEATS", "3"))
 CAPTURE_FILE_BASE = "/tmp/dpi_v1_capture"
 SIGNATURES = {
@@ -456,6 +476,7 @@ if __name__ == "__main__":
             "stack": results["stack"],
             "module": "dpi_v1",
             "target": results["target"],
+            "interface": results["interface"],
             "traffic_profile": results["traffic_profile"],
             "repeats": results["repeats"],
             "concurrent_users": results["concurrent_users"],
