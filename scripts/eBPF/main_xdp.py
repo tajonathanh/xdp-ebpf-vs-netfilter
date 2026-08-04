@@ -443,10 +443,10 @@ def _rate_limiter_profile_settings(profile):
     bruts attendus par rl_config (rate_limiter.c travaille en octets, pas
     en bits)."""
     return {
-        "simple": {"rate_bps": 1_000_000, "burst_bytes": 32 * 1024},      # 8mbit, burst 32k
-        "saturated": {"rate_bps": 250_000, "burst_bytes": 16 * 1024},     # 2mbit, burst 16k
-        "malicious": {"rate_bps": 125_000, "burst_bytes": 8 * 1024},      # 1mbit, burst 8k
-    }.get(profile, {"rate_bps": 1_000_000, "burst_bytes": 32 * 1024})
+        "simple": {"rate_bps": 8_000_000, "burst_bytes": 32 * 1024},      # 8mbit, burst 32k
+        "saturated": {"rate_bps": 2_000_000, "burst_bytes": 16 * 1024},   # 2mbit, burst 16k
+        "malicious": {"rate_bps": 1_000_000, "burst_bytes": 8 * 1024},    # 1mbit, burst 8k
+    }.get(profile, {"rate_bps": 8_000_000, "burst_bytes": 32 * 1024})
 
 def configure_rate_limiter_maps(loader: XdpProgram, profile="simple"):
     if not loader.has_map("rl_config"):
@@ -1054,13 +1054,15 @@ def _write_sequential_summary(collected_results, profile):
         print(f"[!] Échec de l'écriture du résumé JSON ({e}).")
 
     fieldnames = ["module", "stack", "target", "traffic_profile", "repeats", "repeats_completed",
-                  "concurrent_users", "attach_mode", "cpu_softirq_pct", "cpu_context_switches", "status"]
+                  "concurrent_users", "attach_mode", "cpu_softirq_pct", "cpu_context_switches", "status",
+                  "extra_metrics_json"]
     try:
         with summary_csv.open("w", newline="", encoding="utf-8") as fh:
             writer = csv.DictWriter(fh, fieldnames=fieldnames)
             writer.writeheader()
             for label, data in collected_results.items():
                 cpu = data.get("cpu", {}) if isinstance(data, dict) else {}
+                extra = {k: v for k, v in data.items() if k not in fieldnames and k != "cpu"}
                 writer.writerow({
                     "module": label,
                     "stack": data.get("stack", STACK),
@@ -1073,6 +1075,7 @@ def _write_sequential_summary(collected_results, profile):
                     "cpu_softirq_pct": cpu.get("softirq_pct"),
                     "cpu_context_switches": cpu.get("context_switches"),
                     "status": data.get("status", "failed"),
+                    "extra_metrics_json": json.dumps(extra, ensure_ascii=False),
                 })
         print(f"[main_xdp] CSV résumé sauvegardé dans {summary_csv}")
     except OSError as e:

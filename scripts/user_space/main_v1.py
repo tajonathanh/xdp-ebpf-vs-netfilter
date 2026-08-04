@@ -14,9 +14,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 # See test/firewall_v1.py for the rationale: keep this constant in sync
-# across all test modules so a future XDP/eBPF stack can report
-# "stack": "xdp_ebpf" against the same result schema.
-STACK = "user_space"
+# across all test modules so the netfilter/tc stack reports the same
+# result schema as the future XDP/eBPF stack.
+STACK = "netfilter_tc"
 
 # Number of simulated simultaneous clients in combined mode. >1 launches
 # the traffic plan concurrently (N independent client "sessions" running
@@ -557,6 +557,9 @@ def run_combined_mode():
         # firewall_v1.py / dpi_v1.py. Le rate limiter, lui, est réappliqué à
         # CHAQUE répétition plus bas -- exactement comme setup(iface) dans
         # rate_limiter_v1.py -- donc pas de tc ici.
+        _run(["sudo", "iptables", "-P", "INPUT", "DROP"])
+        _run(["sudo", "iptables", "-A", "INPUT", "-i", "lo", "-j", "ACCEPT"])
+        _run(["sudo", "iptables", "-A", "INPUT", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", "22", "-j", "ACCEPT"])
         _run(["sudo", "ufw", "allow", "22/tcp"])
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "udp", "--dport", "53", "-j", "LOG", "--log-prefix", "DNS_PACKET: "])
@@ -720,6 +723,7 @@ def run_combined_mode():
             "repeats_completed": report["repeats_completed"],
             "concurrent_users": report["concurrent_users"],
             "interface": report["interface"],
+            "attach_mode": None,
             "cpu_softirq_pct": cpu_stats.get("softirq_pct"),
             "cpu_context_switches": cpu_stats.get("context_switches"),
             "status": "ok",
@@ -917,15 +921,15 @@ if __name__ == "__main__":
         try:
           with run_summary_csv.open("w", newline="", encoding="utf-8") as fh:
             writer = csv.DictWriter(fh, fieldnames=["module", "stack", "target", "traffic_profile",
-                                                     "repeats", "concurrent_users", "cpu_softirq_pct",
-                                                     "cpu_context_switches", "status", "extra_metrics_json"])
+                                                     "repeats", "concurrent_users", "attach_mode",
+                                                     "cpu_softirq_pct", "cpu_context_switches", "status", "extra_metrics_json"])
             writer.writeheader()
             for module in MODULES:
                 data = summary.get(module, {})
                 if "stack" not in data:
                     writer.writerow({"module": module, "status": data.get("status", "unknown"),
                                       "stack": None, "target": None, "traffic_profile": TRAFFIC_PROFILE,
-                                      "repeats": None, "concurrent_users": None,
+                                      "repeats": None, "concurrent_users": None, "attach_mode": None,
                                       "cpu_softirq_pct": None, "cpu_context_switches": None,
                                       "extra_metrics_json": ""})
                     continue
@@ -937,6 +941,7 @@ if __name__ == "__main__":
                     "traffic_profile": data.get("traffic_profile"),
                     "repeats": data.get("repeats"),
                     "concurrent_users": data.get("concurrent_users"),
+                    "attach_mode": None,
                     "cpu_softirq_pct": (data.get("cpu") or {}).get("softirq_pct"),
                     "cpu_context_switches": (data.get("cpu") or {}).get("context_switches"),
                     "status": "ok",
