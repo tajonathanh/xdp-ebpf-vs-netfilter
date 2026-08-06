@@ -98,3 +98,33 @@ Chaque résultat porte le champ `stack` :
 - `stack: "xdp_ebpf"`
 
 Cela permet de concaténer et d'analyser les résultats ensemble.
+
+> **Correctif (2026-08-06)** : `run_benchmark_cycle()` / `execute_traffic_plan()`
+> suivent désormais la même séquence **warm-up → ping → iperf TCP → iperf
+> UDP → HTTP → CPU → RAM → export** que les 4 scripts `scripts/user_space`
+> (voir leur `parameters.md` pour le détail complet du correctif). Côté
+> `main_xdp.py` :
+> - `_run_warmup()` (même cible/port/durée 2s que côté netfilter/tc) est
+>   appelée une fois par cycle, après l'attache XDP et la configuration des
+>   maps du module, avant la boucle de répétitions — pour que le hook
+>   filtre/limite déjà comme il le fera pendant la mesure réelle.
+> - Les blocs `firewall` et `dpi` d'`execute_traffic_plan()` exécutent
+>   désormais aussi une sonde débit iperf TCP (réutilise `_run_iperf_client()`,
+>   déjà utilisé par le module `rate_limiter`) et une sonde pps/perte UDP
+>   (réutilise `_run_pps_probe()`), une fois par lancement — même cadence
+>   que le flood pps existant. `_run_pps_probe()` a été corrigée pour
+>   capturer aussi `lost_packets` (absent auparavant), condition nécessaire
+>   pour calculer `packet_loss_pct` avec la même formule que côté
+>   `rate_limiter_v1.py`.
+> - `_read_meminfo()` / `_ram_deltas()` (mêmes clés `/proc/meminfo` que côté
+>   netfilter/tc) encadrent chaque cycle, exposées sous `results["ram"]` et
+>   dans les colonnes CSV `ram_used_after_mb` / `ram_used_delta_mb`.
+> - `MASTER_FIELDNAMES` gagne `packet_loss_pct`, `pps`, `ram_used_after_mb`,
+>   `ram_used_delta_mb`, `test_duration_s` — **exactement les mêmes noms de
+>   colonnes**, dans le même ordre, que `scripts/user_space/main_v1.py`,
+>   pour que les deux `master_results.csv` se concatènent sans renommage.
+>
+> Aucune modification des fichiers `.c` : la logique noyau de chaque
+> module (`firewall.c`, `rate_limiter.c`, `dpi.c`, `combined.c`) est
+> inchangée — seule la couche de pilotage Python est concernée par ce
+> correctif d'équivalence méthodologique.

@@ -74,7 +74,9 @@ MASTER_CSV = RESULTS_DIR / "master_results.csv"
 MASTER_FIELDNAMES = [
     "run_id", "timestamp", "script", "stack", "mode", "module", "target",
     "traffic_profile", "concurrent_users", "status", "throughput_mbps",
-    "ping_avg_ms", "ping_loss_pct", "cpu_softirq_pct", "cpu_context_switches",
+    "ping_avg_ms", "ping_loss_pct", "packet_loss_pct", "pps",
+    "cpu_softirq_pct", "cpu_context_switches", "ram_used_after_mb",
+    "ram_used_delta_mb", "test_duration_s",
     "extra_metrics_json",
 ]
 
@@ -212,6 +214,69 @@ def _cpu_deltas(before: dict, after: dict) -> dict:
         "irq_pct": (after["irq"] - before["irq"]) / total_delta * 100,
         "context_switches": after["ctxt"] - before["ctxt"],
     }
+
+def _read_meminfo() -> dict:
+    """Identique à _read_meminfo dans rate_limiter_v1.py / firewall_v1.py /
+    dpi_v1.py / main_v1.py -- même source (/proc/meminfo), mêmes clés,
+    pour que la métrique RAM soit directement comparable entre les deux
+    stacks (voir _ram_deltas)."""
+    values = {}
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                parts = line.split(":")
+                if len(parts) != 2:
+                    continue
+                key = parts[0].strip()
+                if key in ("MemTotal", "MemAvailable"):
+                    values[key] = int(parts[1].strip().split()[0])  # kB
+    except OSError:
+        pass
+    return values
+
+def _ram_deltas(before: dict, after: dict) -> dict:
+    """Identique à _ram_deltas côté user_space : used_mb calculé de la même
+    façon aux deux extrémités du run, plus le delta et le pourcentage."""
+    def _used_mb(snap):
+        total = snap.get("MemTotal")
+        avail = snap.get("MemAvailable")
+        if not total or avail is None:
+            return None
+        return (total - avail) / 1024.0
+
+    before_mb = _used_mb(before)
+    after_mb = _used_mb(after)
+    total_kb = after.get("MemTotal") or before.get("MemTotal")
+    return {
+        "ram_used_before_mb": before_mb,
+        "ram_used_after_mb": after_mb,
+        "ram_used_delta_mb": (after_mb - before_mb) if before_mb is not None and after_mb is not None else None,
+        "ram_used_pct": (after_mb / (total_kb / 1024.0) * 100) if after_mb is not None and total_kb else None,
+    }
+
+def _run_warmup(server_ip: str, port: int, duration: int = 2):
+    """Identique à _run_warmup côté user_space (rate_limiter_v1.py /
+    firewall_v1.py / dpi_v1.py / main_v1.py) : même cible, même port, même
+    durée -- ping + rafale iperf3 TCP courte, résultats ignorés, exécutée
+    une fois par cycle de benchmark (voir run_benchmark_cycle), APRÈS
+    l'attache du hook XDP et la configuration des maps du module, pour que
+    la toute première répétition mesurée ne soit pas pénalisée par un
+    cache ARP/voisinage froid ou par la montée en fréquence du CPU --
+    exactement le même rôle que côté netfilter/tc, pour que le warm-up
+    lui-même ne devienne jamais une source d'asymétrie entre les deux
+    stacks."""
+    print(f"\n--- Warm-up ({duration}s, résultats ignorés) ---")
+    try:
+        subprocess.run(["ping", "-c", "2", "-W", "2", server_ip], capture_output=True, timeout=10)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    if shutil.which("iperf3"):
+        try:
+            subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-J"],
+                            capture_output=True, timeout=duration + 10)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    time.sleep(1)  # stabilisation post warm-up, identique côté netfilter/tc
 
 # ==========================================
 # CHARGEUR XDP STATIQUE (ip link + bpftool, sans JIT)
@@ -593,10 +658,16 @@ def _run_pps_probe(server_ip, port, duration=3, packet_len=64):
         summary = data.get("end", {}).get("sum") or {}
         packets = summary.get("packets")
         seconds = summary.get("seconds")
+        lost_packets = summary.get("lost_packets")
         return {
             "packets": packets,
             "seconds": seconds,
             "pps": (packets / seconds) if packets and seconds else None,
+            # BUGFIX (parité) : rate_limiter_v1.py::_run_pps_probe capture
+            # aussi lost_packets pour calculer packet_loss_pct -- absent
+            # ici auparavant, ce qui aurait forcé un calcul de perte non
+            # comparable (source différente) entre les deux stacks.
+            "lost_packets": lost_packets,
         }
     except (subprocess.TimeoutExpired, json.JSONDecodeError, AttributeError, OSError):
         return {"packets": None, "pps": None, "error": "parse_failed"}
@@ -733,6 +804,24 @@ def execute_traffic_plan(profile, module_name, loader=None, repeat_index=0, tota
             metrics["pps_flood_pps"] = pps_flood["pps"]
             metrics["pps_flood_packets"] = pps_flood["packets"]
 
+        # Sondes standardisées débit/pps/perte (iperf TCP puis UDP), une
+        # seule fois par lancement — même cadence que pps_flood ci-dessus
+        # et exactement le même comportement que firewall_v1.py côté
+        # netfilter/tc (voir _run_iperf_tcp_probe / _run_pps_probe dans
+        # firewall_v1.py), pour que "throughput, PPS, packet loss" restent
+        # des métriques partagées par tous les modules, pas seulement
+        # rate_limiter.
+        if repeat_index == total_repeats - 1:
+            print("[Trafic] Sonde débit iperf TCP (port autorisé)...")
+            iperf_tcp = _run_iperf_client(duration=3)
+            metrics["throughput_mbps"] = iperf_tcp.get("mbps")
+            print("[Trafic] Sonde pps iperf UDP (port autorisé)...")
+            fw_pps_probe = _run_pps_probe(SERVER_IP, IPERF_PORT, duration=3)
+            metrics["pps"] = fw_pps_probe.get("pps")
+            packets = fw_pps_probe.get("packets")
+            lost = fw_pps_probe.get("lost_packets")
+            metrics["packet_loss_pct"] = (lost / (packets + lost) * 100) if packets and lost is not None and (packets + lost) else None
+
     if module_name in ["dpi", "sequential", "combined"]:
         params = _dpi_test_params(profile)
         dpi_signatures = ["malicious_payload_test", "sqlmap", "union select"]
@@ -753,6 +842,21 @@ def execute_traffic_plan(profile, module_name, loader=None, repeat_index=0, tota
         except Exception as e:
             print(f"[!] Sonde HTTP/DPI échouée ({e}).")
             metrics["http_success_rate"] = 0.0
+
+        # Mêmes sondes standardisées débit/pps/perte que le bloc firewall
+        # ci-dessus et que dpi_v1.py côté netfilter/tc (voir
+        # _run_iperf_tcp_probe / _run_pps_probe dans dpi_v1.py) — une seule
+        # fois par lancement, hors du chemin HTTP inspecté par la DPI.
+        if repeat_index == total_repeats - 1 and "throughput_mbps" not in metrics:
+            print("[Trafic] Sonde débit iperf TCP (hors chemin HTTP inspecté)...")
+            dpi_iperf_tcp = _run_iperf_client(duration=3)
+            metrics["throughput_mbps"] = dpi_iperf_tcp.get("mbps")
+            print("[Trafic] Sonde pps iperf UDP (hors chemin HTTP inspecté)...")
+            dpi_pps_probe = _run_pps_probe(SERVER_IP, IPERF_PORT, duration=3)
+            metrics["pps"] = dpi_pps_probe.get("pps")
+            packets = dpi_pps_probe.get("packets")
+            lost = dpi_pps_probe.get("lost_packets")
+            metrics["packet_loss_pct"] = (lost / (packets + lost) * 100) if packets and lost is not None and (packets + lost) else None
 
     if module_name in ["rate_limiter", "sequential", "combined"]:
         rl_settings = _rate_limiter_profile_settings(profile)
@@ -801,6 +905,17 @@ def execute_traffic_plan(profile, module_name, loader=None, repeat_index=0, tota
         # rate_limiter_v1.py et main_v1.py ("sous limite").
         pps_probe = _run_pps_probe(SERVER_IP, IPERF_PORT, duration=3)
         metrics["pps_probe_pps"] = pps_probe.get("pps")
+        metrics["pps"] = pps_probe.get("pps")  # standardized alias, mirrors rate_limiter_v1.py
+        # Standardized packet-loss metric, identical formula to
+        # rate_limiter_v1.py's packet_loss_pct (derived from the same UDP
+        # pps probe, measured while the limit is still active).
+        packet_loss_pct = None
+        packets = pps_probe.get("packets")
+        lost = pps_probe.get("lost_packets")
+        if packets and lost is not None:
+            total_sent = packets + lost
+            packet_loss_pct = (lost / total_sent * 100) if total_sent else None
+        metrics["packet_loss_pct"] = packet_loss_pct
 
     time.sleep(1)
     return metrics
@@ -873,6 +988,8 @@ def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, prof
     except (OSError, ValueError) as e:
         print(f"[!] Impossible de lire /proc/stat avant le test ({e}) — les métriques CPU seront absentes.")
         cpu_before = None
+    ram_before = _read_meminfo()
+    cycle_start = time.monotonic()
 
     # Chargement statique du .o produit par le Makefile via 'ip link' (libbpf),
     # aucune compilation n'a lieu ici : function_name doit correspondre à la
@@ -920,6 +1037,13 @@ def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, prof
                 print(f"[!] Configuration des maps du module échouée ({e}) — le module tourne avec ses valeurs par défaut.")
                 status = "partial (config maps)"
 
+        # Warm-up : même cible/port/durée que côté netfilter/tc, résultats
+        # ignorés -- voir _run_warmup() pour le détail. Placé après
+        # l'attache XDP et la configuration des maps (le hook doit déjà
+        # filtrer/limiter comme il le fera pendant la mesure réelle),
+        # avant la boucle de répétitions.
+        _run_warmup(SERVER_IP, IPERF_PORT, duration=2)
+
         traffic_runs = []
         for i in range(REPEATS):
             print(f"\n--- Répétition {i+1}/{REPEATS} ({module_label}, profil {profile}) ---")
@@ -960,6 +1084,9 @@ def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, prof
     except (OSError, ValueError) as e:
         print(f"[!] Impossible de lire /proc/stat après le test ({e}) — les métriques CPU seront absentes.")
         cpu_deltas = {}
+    ram_after = _read_meminfo()
+    ram_deltas = _ram_deltas(ram_before, ram_after)
+    test_duration_s = round(time.monotonic() - cycle_start, 3)
 
     results = {
         "module": module_label,
@@ -973,6 +1100,8 @@ def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, prof
         "attach_mode": loader.mode,
         "status": status,
         "cpu": cpu_deltas,
+        "ram": ram_deltas,
+        "test_duration_s": test_duration_s,
         "metrics": extra_metrics,
     }
 
@@ -1002,6 +1131,9 @@ def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, prof
         "attach_mode": loader.mode,
         "cpu_softirq_pct": cpu_deltas.get("softirq_pct"),
         "cpu_context_switches": cpu_deltas.get("context_switches"),
+        "ram_used_after_mb": ram_deltas.get("ram_used_after_mb"),
+        "ram_used_delta_mb": ram_deltas.get("ram_used_delta_mb"),
+        "test_duration_s": test_duration_s,
         "status": status,
         "extra_metrics_json": json.dumps(extra_metrics),
     }
@@ -1027,10 +1159,15 @@ def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, prof
         "concurrent_users": CONCURRENT_USERS,
         "status": status,
         "throughput_mbps": extra_metrics.get("throughput_mbps_mean", extra_metrics.get("after_limit_mbps_mean")),
-        "ping_avg_ms": None,
-        "ping_loss_pct": None,
+        "ping_avg_ms": extra_metrics.get("ping_latency_ms_mean"),
+        "ping_loss_pct": extra_metrics.get("ping_loss_pct_mean"),
+        "packet_loss_pct": extra_metrics.get("packet_loss_pct_mean"),
+        "pps": extra_metrics.get("pps_mean", extra_metrics.get("pps_probe_pps_mean")),
         "cpu_softirq_pct": cpu_deltas.get("softirq_pct"),
         "cpu_context_switches": cpu_deltas.get("context_switches"),
+        "ram_used_after_mb": ram_deltas.get("ram_used_after_mb"),
+        "ram_used_delta_mb": ram_deltas.get("ram_used_delta_mb"),
+        "test_duration_s": test_duration_s,
         "extra_metrics_json": json.dumps(extra_metrics, ensure_ascii=False),
     })
     print(f"[main_xdp] Ligne ajoutée au master CSV : {MASTER_CSV}")

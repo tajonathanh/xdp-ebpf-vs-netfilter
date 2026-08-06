@@ -47,6 +47,14 @@ def _get_profile():
 SERVER_IP = _get_server_ip()
 INTERFACE = _get_interface()
 TRAFFIC_PROFILE = _get_profile()
+# IPERF_PORT/HTTP_PORT: same env vars, same defaults as rate_limiter_v1.py /
+# dpi_v1.py / main_v1.py / main_xdp.py. firewall_v1.py did not previously
+# run any throughput/pps probe of its own -- added below (see
+# _run_iperf_tcp_probe / _run_pps_probe) so "throughput, PPS, packet loss"
+# are standardized, shared metrics across every module, not just
+# rate_limiter, on both stacks (see parameters.md).
+IPERF_PORT = int(os.environ.get("IPERF_PORT", "5201"))
+HTTP_PORT = int(os.environ.get("HTTP_PORT", "80"))
 # Number of simulated simultaneous clients probing the firewall. >1 fires
 # the port checks concurrently instead of one after another, which is a
 # closer approximation of real multi-client traffic than a strict
@@ -96,6 +104,127 @@ def _cpu_deltas(before: dict, after: dict) -> dict:
         "irq_pct": (after["irq"] - before["irq"]) / total_delta * 100,
         "context_switches": after["ctxt"] - before["ctxt"],
     }
+
+
+def _read_meminfo() -> dict:
+    """Same source/keys/rationale as rate_limiter_v1.py's _read_meminfo:
+    RAM is now a standardized metric captured the same way (before/after
+    snapshot of /proc/meminfo) in every module on both stacks, alongside
+    the existing CPU softirq/context-switch snapshot."""
+    values = {}
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                parts = line.split(":")
+                if len(parts) != 2:
+                    continue
+                key = parts[0].strip()
+                if key in ("MemTotal", "MemAvailable"):
+                    values[key] = int(parts[1].strip().split()[0])  # kB
+    except OSError:
+        pass
+    return values
+
+
+def _ram_deltas(before: dict, after: dict) -> dict:
+    """See rate_limiter_v1.py's _ram_deltas for the rationale."""
+    def _used_mb(snap):
+        total = snap.get("MemTotal")
+        avail = snap.get("MemAvailable")
+        if not total or avail is None:
+            return None
+        return (total - avail) / 1024.0
+
+    before_mb = _used_mb(before)
+    after_mb = _used_mb(after)
+    total_kb = after.get("MemTotal") or before.get("MemTotal")
+    return {
+        "ram_used_before_mb": before_mb,
+        "ram_used_after_mb": after_mb,
+        "ram_used_delta_mb": (after_mb - before_mb) if before_mb is not None and after_mb is not None else None,
+        "ram_used_pct": (after_mb / (total_kb / 1024.0) * 100) if after_mb is not None and total_kb else None,
+    }
+
+
+def _run_warmup(server_ip: str, port: int, duration: int = 2):
+    """See rate_limiter_v1.py's _run_warmup for the rationale: same
+    target/port/duration, run identically on the XDP/eBPF side
+    (main_xdp.py's execute_traffic_plan) before the measured repeats, so
+    the firewall module's benchmark starts from the same "warm" state
+    (ARP/conntrack populated, CPU frequency settled) on both stacks."""
+    print(f"\n--- Warm-up ({duration}s, résultats ignorés) ---")
+    try:
+        subprocess.run(["ping", "-c", "2", "-W", "2", server_ip], capture_output=True, timeout=10)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    if shutil.which("iperf3"):
+        try:
+            subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-J"],
+                            capture_output=True, timeout=duration + 10)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    time.sleep(1)  # stabilisation post warm-up, identique sur les deux stacks
+
+
+def _run_iperf_tcp_probe(server_ip: str, port: int, duration: int = 3) -> dict:
+    """Standardized TCP throughput probe -- same tool/JSON parsing as
+    rate_limiter_v1.py's before/after measurements, but run once here
+    (the firewall module has no "before/after limit" bracket to justify
+    two runs per repeat). Gives firewall_v1.py a throughput_mbps figure
+    directly comparable to the other modules' instead of leaving that
+    column empty."""
+    if not shutil.which("iperf3"):
+        return {"mbps": None, "error": "iperf3_not_available"}
+    try:
+        proc = subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-J"],
+                               capture_output=True, text=True, timeout=duration + 15)
+        data = json.loads(proc.stdout)
+        end = data.get("end", {})
+        bits = end.get("sum_received", {}).get("bits_per_second")
+        return {
+            "mbps": (bits / 1_000_000) if bits is not None else None,
+            "retransmits": end.get("sum_sent", {}).get("retransmits"),
+            "lost_packets": end.get("sum_received", {}).get("lost_packets"),
+        }
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, AttributeError, OSError):
+        return {"mbps": None, "error": "parse_failed"}
+
+
+def _run_pps_probe(server_ip: str, port: int, duration: int = 3, packet_len: int = 64) -> dict:
+    """Identical to rate_limiter_v1.py's _run_pps_probe: small-packet UDP
+    burst, used here to derive the standardized pps/packet_loss_pct
+    metrics for the firewall module too."""
+    if not shutil.which("iperf3"):
+        return {"packets": None, "pps": None, "error": "iperf3_not_available"}
+    try:
+        proc = subprocess.run(
+            ["iperf3", "-c", server_ip, "-p", str(port), "-u", "-b", "0", "-l", str(packet_len), "-t", str(duration), "-J"],
+            capture_output=True, text=True, timeout=duration + 15,
+        )
+        data = json.loads(proc.stdout)
+        summary = data.get("end", {}).get("sum") or {}
+        packets = summary.get("packets")
+        seconds = summary.get("seconds")
+        lost_packets = summary.get("lost_packets")
+        return {
+            "packets": packets,
+            "seconds": seconds,
+            "pps": (packets / seconds) if packets and seconds else None,
+            "lost_packets": lost_packets,
+        }
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, AttributeError, OSError):
+        return {"packets": None, "pps": None, "error": "parse_failed"}
+
+
+def _packet_loss_pct(pps_probe: dict):
+    """Same formula everywhere (see rate_limiter_v1.py / main_v1.py /
+    main_xdp.py): derived from the standardized UDP pps probe."""
+    packets = pps_probe.get("packets")
+    lost = pps_probe.get("lost_packets")
+    if not packets or lost is None:
+        return None
+    total_sent = packets + lost
+    return (lost / total_sent * 100) if total_sent else None
 
 
 import subprocess
@@ -341,6 +470,9 @@ def _parse_ping_stats(output):
 
 
 def test():
+    test_start = time.monotonic()
+    _run_warmup(SERVER_IP, IPERF_PORT, duration=2)
+
     ping_latencies = []
     ping_stats_list = []
     allowed_counts = 0
@@ -405,6 +537,15 @@ def test():
     print("\n--- Flood pps sur port bloqué (23) ---")
     pps_flood = _run_pps_flood(SERVER_IP, 23, duration=3)
 
+    # Standardized throughput/pps/packet-loss probes (iperf TCP then UDP),
+    # against the allowed iperf port -- same tool/parsing as
+    # rate_limiter_v1.py, run once per launch (like pps_flood above) so
+    # every module now reports the same shared metric set.
+    print("\n--- Débit iperf TCP (port autorisé) ---")
+    iperf_tcp = _run_iperf_tcp_probe(SERVER_IP, IPERF_PORT, duration=3)
+    print("\n--- Sondage pps iperf UDP (port autorisé) ---")
+    pps_probe = _run_pps_probe(SERVER_IP, IPERF_PORT, duration=3)
+
     avg_ping = sum(ping_latencies) / len(ping_latencies) if ping_latencies else None
     packet_loss = [s["packet_loss_pct"] for s in ping_stats_list if s["packet_loss_pct"] is not None]
     jitter = [s["rtt_mdev_ms"] for s in ping_stats_list if s["rtt_mdev_ms"] is not None]
@@ -418,6 +559,7 @@ def test():
         "concurrent_users": CONCURRENT_USERS,
         "ping_ok": len(ping_latencies) > 0,
         "ping_latency_ms": avg_ping,
+        "ping_avg_ms": avg_ping,  # standardized alias (shared across modules/stacks)
         "ping_loss_pct_avg": sum(packet_loss) / len(packet_loss) if packet_loss else None,
         "ping_jitter_ms_avg": sum(jitter) / len(jitter) if jitter else None,
         "ping_stats": ping_stats_list,
@@ -425,6 +567,11 @@ def test():
         "blocked_port_23_ratio": blocked_counts / REPEATS,
         "stateful_rules_sample": stateful_rules,
         "pps_flood": pps_flood,
+        "throughput_mbps": iperf_tcp.get("mbps"),  # standardized alias
+        "pps_probe": pps_probe,
+        "pps": pps_probe.get("pps"),  # standardized alias
+        "packet_loss_pct": _packet_loss_pct(pps_probe),  # standardized alias
+        "test_duration_s": round(time.monotonic() - test_start, 3),
     }
     print("\n--- Résultats firewall ---")
     print(json.dumps(results, indent=2))
@@ -484,12 +631,15 @@ if __name__ == "__main__":
         environment = _capture_environment()
         setup()
         cpu_before = _read_proc_stat()
+        ram_before = _read_meminfo()
         try:
             results = test()
         finally:
             cpu_after = _read_proc_stat()
+            ram_after = _read_meminfo()
             _safe_cleanup()
         results["cpu"] = _cpu_deltas(cpu_before, cpu_after)
+        results["ram"] = _ram_deltas(ram_before, ram_after)
         results["environment"] = environment
 
         try:
@@ -517,8 +667,14 @@ if __name__ == "__main__":
             "allowed_port_80_ratio": results["allowed_port_80_ratio"],
             "blocked_port_23_ratio": results["blocked_port_23_ratio"],
             "pps_flood_pps": results["pps_flood"].get("pps"),
+            "throughput_mbps": results["throughput_mbps"],
+            "pps": results["pps"],
+            "packet_loss_pct": results["packet_loss_pct"],
             "cpu_softirq_pct": results["cpu"].get("softirq_pct"),
             "cpu_context_switches": results["cpu"].get("context_switches"),
+            "ram_used_after_mb": results["ram"].get("ram_used_after_mb"),
+            "ram_used_delta_mb": results["ram"].get("ram_used_delta_mb"),
+            "test_duration_s": results["test_duration_s"],
             "kernel": environment.get("kernel"),
         }
         try:

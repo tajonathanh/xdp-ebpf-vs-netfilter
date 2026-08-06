@@ -74,7 +74,9 @@ MASTER_CSV = RESULTS_DIR / "master_results.csv"
 MASTER_FIELDNAMES = [
     "run_id", "timestamp", "script", "stack", "mode", "module", "target",
     "traffic_profile", "concurrent_users", "status", "throughput_mbps",
-    "ping_avg_ms", "ping_loss_pct", "cpu_softirq_pct", "cpu_context_switches",
+    "ping_avg_ms", "ping_loss_pct", "packet_loss_pct", "pps",
+    "cpu_softirq_pct", "cpu_context_switches", "ram_used_after_mb",
+    "ram_used_delta_mb", "test_duration_s",
     "extra_metrics_json",
 ]
 # Filenames stamped with a run_id look like "..._20260729_141530.json" --
@@ -286,9 +288,79 @@ def _run_pps_probe(server_ip: str, port: int, duration: int = 3, packet_len: int
             "packets": packets,
             "seconds": seconds,
             "pps": (packets / seconds) if packets and seconds else None,
+            # Same field as rate_limiter_v1.py / main_xdp.py, used to derive
+            # the standardized packet_loss_pct metric below.
+            "lost_packets": summary.get("lost_packets"),
         }
     except (json.JSONDecodeError, AttributeError):
         return {"packets": None, "pps": None, "error": "parse_failed"}
+
+
+def _packet_loss_pct(pps_probe: dict):
+    """Standardized packet_loss_pct, same formula on both stacks (see
+    rate_limiter_v1.py / main_xdp.py): derived from the UDP pps probe."""
+    packets = pps_probe.get("packets")
+    lost = pps_probe.get("lost_packets")
+    if not packets or lost is None:
+        return None
+    total_sent = packets + lost
+    return (lost / total_sent * 100) if total_sent else None
+
+
+def _read_meminfo() -> dict:
+    """See test/rate_limiter_v1.py's _read_meminfo for the rationale."""
+    values = {}
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                parts = line.split(":")
+                if len(parts) != 2:
+                    continue
+                key = parts[0].strip()
+                if key in ("MemTotal", "MemAvailable"):
+                    values[key] = int(parts[1].strip().split()[0])  # kB
+    except OSError:
+        pass
+    return values
+
+
+def _ram_deltas(before: dict, after: dict) -> dict:
+    """See test/rate_limiter_v1.py's _ram_deltas for the rationale."""
+    def _used_mb(snap):
+        total = snap.get("MemTotal")
+        avail = snap.get("MemAvailable")
+        if not total or avail is None:
+            return None
+        return (total - avail) / 1024.0
+
+    before_mb = _used_mb(before)
+    after_mb = _used_mb(after)
+    total_kb = after.get("MemTotal") or before.get("MemTotal")
+    return {
+        "ram_used_before_mb": before_mb,
+        "ram_used_after_mb": after_mb,
+        "ram_used_delta_mb": (after_mb - before_mb) if before_mb is not None and after_mb is not None else None,
+        "ram_used_pct": (after_mb / (total_kb / 1024.0) * 100) if after_mb is not None and total_kb else None,
+    }
+
+
+def _run_warmup(server_ip: str, port: int, duration: int = 2):
+    """See test/rate_limiter_v1.py's _run_warmup for the rationale. Run
+    identically here (combined mode) and in main_xdp.py's
+    run_benchmark_cycle, before any measured repetition, so warm-up itself
+    is never a source of asymmetry between the two stacks."""
+    print(f"\n--- Warm-up ({duration}s, résultats ignorés) ---")
+    try:
+        subprocess.run(["ping", "-c", "2", "-W", "2", server_ip], capture_output=True, timeout=10)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    if shutil.which("iperf3"):
+        try:
+            subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-J"],
+                            capture_output=True, timeout=duration + 10)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    time.sleep(1)  # stabilisation post warm-up, identique côté XDP/eBPF
 
 
 DPI_SIGNATURES = {
@@ -596,6 +668,14 @@ def run_combined_mode():
               f"limite débit={rl_settings['rate']})")
 
         cpu_before = _read_proc_stat()
+        ram_before = _read_meminfo()
+        combined_start = time.monotonic()
+
+        # Warm-up : même cible/port/durée que côté rate_limiter_v1.py /
+        # main_xdp.py, résultats ignorés -- une seule fois, après la mise
+        # en place des règles iptables/tc, avant la boucle de répétitions.
+        _run_warmup(SERVER_IP, int(IPERF_PORT), duration=2)
+
         traffic_runs = []
 
         for i in range(REPEATS):
@@ -670,11 +750,16 @@ def run_combined_mode():
 
             pps_probe = _run_pps_probe(SERVER_IP, IPERF_PORT, duration=3)
             m["pps_probe_pps"] = pps_probe.get("pps")
+            m["pps"] = pps_probe.get("pps")  # standardized alias
+            m["packet_loss_pct"] = _packet_loss_pct(pps_probe)  # standardized alias
 
             traffic_runs.append(m)
 
         cpu_after = _read_proc_stat()
         cpu_stats = _cpu_deltas(cpu_before, cpu_after)
+        ram_after = _read_meminfo()
+        ram_stats = _ram_deltas(ram_before, ram_after)
+        combined_duration_s = round(time.monotonic() - combined_start, 3)
         aggregated_metrics = _aggregate_repeats(traffic_runs)
 
         https_bypass_demo = _run_https_bypass_demo(SERVER_IP, HTTPS_PORT)
@@ -703,6 +788,8 @@ def run_combined_mode():
             "controls": {"firewall": "active", "dpi": "active", "rate_limiter": rl_settings["rate"]},
             "metrics": aggregated_metrics,
             "cpu": cpu_stats,
+            "ram": ram_stats,
+            "test_duration_s": combined_duration_s,
             "iptables_hits": iptables_hits,
             "kernel_log_count": len(matching_log_lines),
             "https_bypass_demo": https_bypass_demo,
@@ -731,6 +818,9 @@ def run_combined_mode():
             "attach_mode": None,
             "cpu_softirq_pct": cpu_stats.get("softirq_pct"),
             "cpu_context_switches": cpu_stats.get("context_switches"),
+            "ram_used_after_mb": ram_stats.get("ram_used_after_mb"),
+            "ram_used_delta_mb": ram_stats.get("ram_used_delta_mb"),
+            "test_duration_s": combined_duration_s,
             "status": "ok",
             "extra_metrics_json": json.dumps(aggregated_metrics, ensure_ascii=False),
         }
@@ -756,8 +846,13 @@ def run_combined_mode():
             "throughput_mbps": aggregated_metrics.get("throughput_mbps_mean"),
             "ping_avg_ms": aggregated_metrics.get("ping_latency_ms_mean"),
             "ping_loss_pct": aggregated_metrics.get("ping_loss_pct_mean"),
+            "packet_loss_pct": aggregated_metrics.get("packet_loss_pct_mean"),
+            "pps": aggregated_metrics.get("pps_mean", aggregated_metrics.get("pps_probe_pps_mean")),
             "cpu_softirq_pct": cpu_stats.get("softirq_pct"),
             "cpu_context_switches": cpu_stats.get("context_switches"),
+            "ram_used_after_mb": ram_stats.get("ram_used_after_mb"),
+            "ram_used_delta_mb": ram_stats.get("ram_used_delta_mb"),
+            "test_duration_s": combined_duration_s,
             "extra_metrics_json": json.dumps(aggregated_metrics, ensure_ascii=False),
         })
         print(f"[main_v1] Ligne ajoutée au master CSV : {MASTER_CSV}")
@@ -780,6 +875,8 @@ def run_combined_mode():
         print(f"HTTPS bypass demo   : {'ran' if https_bypass_demo.get('ran') else 'skipped (' + str(https_bypass_demo.get('reason')) + ')'}")
         print(f"CPU softirq %       : {cpu_stats.get('softirq_pct', 'unknown')}")
         print(f"Context switches    : {cpu_stats.get('context_switches', 'unknown')}")
+        print(f"RAM utilisée (fin)  : {ram_stats.get('ram_used_after_mb', 'unknown')} MB")
+        print(f"Durée totale        : {combined_duration_s} s")
         print(f"Report file         : {out_file}\n")
 
     finally:
@@ -900,10 +997,15 @@ if __name__ == "__main__":
                 "concurrent_users": data.get("concurrent_users") if isinstance(data, dict) else None,
                 "status": data.get("status", "ok") if isinstance(data, dict) else "failed",
                 "throughput_mbps": extra.get("throughput_mbps"),
-                "ping_avg_ms": extra.get("ping_avg_ms"),
-                "ping_loss_pct": extra.get("ping_loss_pct"),
+                "ping_avg_ms": extra.get("ping_avg_ms") or extra.get("ping_latency_ms"),
+                "ping_loss_pct": extra.get("ping_loss_pct") or extra.get("ping_loss_pct_avg"),
+                "packet_loss_pct": extra.get("packet_loss_pct"),
+                "pps": extra.get("pps") or (extra.get("pps_probe") or {}).get("pps"),
                 "cpu_softirq_pct": (data.get("cpu") or {}).get("softirq_pct") if isinstance(data, dict) else None,
                 "cpu_context_switches": (data.get("cpu") or {}).get("context_switches") if isinstance(data, dict) else None,
+                "ram_used_after_mb": (data.get("ram") or {}).get("ram_used_after_mb") if isinstance(data, dict) else None,
+                "ram_used_delta_mb": (data.get("ram") or {}).get("ram_used_delta_mb") if isinstance(data, dict) else None,
+                "test_duration_s": extra.get("test_duration_s"),
                 "extra_metrics_json": json.dumps(extra, ensure_ascii=False),
             })
 

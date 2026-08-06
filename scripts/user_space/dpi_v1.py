@@ -3,6 +3,7 @@ import json
 import os
 import re
 import subprocess
+import shutil
 import sys
 import signal
 import atexit
@@ -55,6 +56,10 @@ def _get_profile():
 SERVER_IP = _get_server_ip()
 INTERFACE = _get_interface()
 HTTP_PORT = int(os.environ.get("HTTP_PORT", "80"))
+# Same env var/default as rate_limiter_v1.py / firewall_v1.py / main_v1.py /
+# main_xdp.py -- used below by the standardized throughput/pps probes
+# (dpi_v1.py did not previously run any iperf-based measurement).
+IPERF_PORT = int(os.environ.get("IPERF_PORT", "5201"))
 # Optional: only used by the HTTPS bypass demo below. Requires a TLS
 # listener on the remote server (see parameters.md "Requirements for the
 # HTTPS bypass demo" for a minimal setup). If unreachable, the demo is
@@ -106,6 +111,117 @@ def _cpu_deltas(before: dict, after: dict) -> dict:
         "irq_pct": (after["irq"] - before["irq"]) / total_delta * 100,
         "context_switches": after["ctxt"] - before["ctxt"],
     }
+
+
+def _read_meminfo() -> dict:
+    """See rate_limiter_v1.py's _read_meminfo for the rationale -- same
+    source/keys, so RAM is a standardized metric across every module."""
+    values = {}
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                parts = line.split(":")
+                if len(parts) != 2:
+                    continue
+                key = parts[0].strip()
+                if key in ("MemTotal", "MemAvailable"):
+                    values[key] = int(parts[1].strip().split()[0])  # kB
+    except OSError:
+        pass
+    return values
+
+
+def _ram_deltas(before: dict, after: dict) -> dict:
+    """See rate_limiter_v1.py's _ram_deltas for the rationale."""
+    def _used_mb(snap):
+        total = snap.get("MemTotal")
+        avail = snap.get("MemAvailable")
+        if not total or avail is None:
+            return None
+        return (total - avail) / 1024.0
+
+    before_mb = _used_mb(before)
+    after_mb = _used_mb(after)
+    total_kb = after.get("MemTotal") or before.get("MemTotal")
+    return {
+        "ram_used_before_mb": before_mb,
+        "ram_used_after_mb": after_mb,
+        "ram_used_delta_mb": (after_mb - before_mb) if before_mb is not None and after_mb is not None else None,
+        "ram_used_pct": (after_mb / (total_kb / 1024.0) * 100) if after_mb is not None and total_kb else None,
+    }
+
+
+def _run_warmup(server_ip: str, port: int, duration: int = 2):
+    """See rate_limiter_v1.py's _run_warmup for the rationale: same
+    target/port/duration, run identically on the XDP/eBPF side before the
+    measured repeats/captures start."""
+    print(f"\n--- Warm-up ({duration}s, résultats ignorés) ---")
+    try:
+        subprocess.run(["ping", "-c", "2", "-W", "2", server_ip], capture_output=True, timeout=10)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    if shutil.which("iperf3"):
+        try:
+            subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-J"],
+                            capture_output=True, timeout=duration + 10)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    time.sleep(1)  # stabilisation post warm-up, identique sur les deux stacks
+
+
+def _run_iperf_tcp_probe(server_ip: str, port: int, duration: int = 3) -> dict:
+    """See firewall_v1.py's _run_iperf_tcp_probe for the rationale:
+    standardized TCP throughput figure, run once per launch (DPI, like
+    the firewall module, has no "before/after limit" bracket)."""
+    if not shutil.which("iperf3"):
+        return {"mbps": None, "error": "iperf3_not_available"}
+    try:
+        proc = subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-J"],
+                               capture_output=True, text=True, timeout=duration + 15)
+        data = json.loads(proc.stdout)
+        end = data.get("end", {})
+        bits = end.get("sum_received", {}).get("bits_per_second")
+        return {
+            "mbps": (bits / 1_000_000) if bits is not None else None,
+            "retransmits": end.get("sum_sent", {}).get("retransmits"),
+            "lost_packets": end.get("sum_received", {}).get("lost_packets"),
+        }
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, AttributeError, OSError):
+        return {"mbps": None, "error": "parse_failed"}
+
+
+def _run_pps_probe(server_ip: str, port: int, duration: int = 3, packet_len: int = 64) -> dict:
+    """Identical to rate_limiter_v1.py's _run_pps_probe."""
+    if not shutil.which("iperf3"):
+        return {"packets": None, "pps": None, "error": "iperf3_not_available"}
+    try:
+        proc = subprocess.run(
+            ["iperf3", "-c", server_ip, "-p", str(port), "-u", "-b", "0", "-l", str(packet_len), "-t", str(duration), "-J"],
+            capture_output=True, text=True, timeout=duration + 15,
+        )
+        data = json.loads(proc.stdout)
+        summary = data.get("end", {}).get("sum") or {}
+        packets = summary.get("packets")
+        seconds = summary.get("seconds")
+        lost_packets = summary.get("lost_packets")
+        return {
+            "packets": packets,
+            "seconds": seconds,
+            "pps": (packets / seconds) if packets and seconds else None,
+            "lost_packets": lost_packets,
+        }
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, AttributeError, OSError):
+        return {"packets": None, "pps": None, "error": "parse_failed"}
+
+
+def _packet_loss_pct(pps_probe: dict):
+    """Same formula everywhere -- see rate_limiter_v1.py / firewall_v1.py."""
+    packets = pps_probe.get("packets")
+    lost = pps_probe.get("lost_packets")
+    if not packets or lost is None:
+        return None
+    total_sent = packets + lost
+    return (lost / total_sent * 100) if total_sent else None
 
 
 def _run_concurrent(fn, args_list, max_workers):
@@ -311,6 +427,9 @@ def _fetch_iptables_rule_hits():
 
 
 def test():
+    test_start = time.monotonic()
+    _run_warmup(SERVER_IP, IPERF_PORT, duration=2)
+
     detections_acc = {sig: 0 for sig in SIGNATURES}
     capture_files = []
     http_requests = []
@@ -402,6 +521,16 @@ def test():
     matching_lines = [line for line in dmesg_lines if "[DPI:" in line or "DPI_HTTP_SIG" in line][-50:]
     kernel_log_count = len(matching_lines)
     detections = {sig: (detections_acc[sig] > 0) for sig in SIGNATURES}
+
+    # Standardized throughput/pps/packet-loss probes (iperf TCP then UDP),
+    # against the allowed iperf port -- same tool/parsing as
+    # rate_limiter_v1.py / firewall_v1.py, run once per launch so every
+    # module reports the same shared metric set.
+    print("\n--- Débit iperf TCP (hors chemin HTTP inspecté) ---")
+    iperf_tcp = _run_iperf_tcp_probe(SERVER_IP, IPERF_PORT, duration=3)
+    print("\n--- Sondage pps iperf UDP (hors chemin HTTP inspecté) ---")
+    pps_probe = _run_pps_probe(SERVER_IP, IPERF_PORT, duration=3)
+
     results = {
         "stack": STACK,
         "target": SERVER_IP,
@@ -420,6 +549,11 @@ def test():
         "iptables_hits": iptables_hits,
         "kernel_log_count": kernel_log_count,
         "https_bypass_demo": https_bypass_demo,
+        "throughput_mbps": iperf_tcp.get("mbps"),  # standardized alias
+        "pps_probe": pps_probe,
+        "pps": pps_probe.get("pps"),  # standardized alias
+        "packet_loss_pct": _packet_loss_pct(pps_probe),  # standardized alias
+        "test_duration_s": round(time.monotonic() - test_start, 3),
     }
     print("\n--- Résultats DPI ---")
     print(json.dumps(results, indent=2))
@@ -473,12 +607,15 @@ if __name__ == "__main__":
         environment = _capture_environment()
         setup()
         cpu_before = _read_proc_stat()
+        ram_before = _read_meminfo()
         try:
             results = test()
         finally:
             cpu_after = _read_proc_stat()
+            ram_after = _read_meminfo()
             _safe_cleanup()
         results["cpu"] = _cpu_deltas(cpu_before, cpu_after)
+        results["ram"] = _ram_deltas(ram_before, ram_after)
         results["environment"] = environment
 
         try:
@@ -499,8 +636,14 @@ if __name__ == "__main__":
             "detected_count": results["detected_count"],
             "kernel_log_count": results["kernel_log_count"],
             "https_bypass_ran": results["https_bypass_demo"].get("ran"),
+            "throughput_mbps": results["throughput_mbps"],
+            "pps": results["pps"],
+            "packet_loss_pct": results["packet_loss_pct"],
             "cpu_softirq_pct": results["cpu"].get("softirq_pct"),
             "cpu_context_switches": results["cpu"].get("context_switches"),
+            "ram_used_after_mb": results["ram"].get("ram_used_after_mb"),
+            "ram_used_delta_mb": results["ram"].get("ram_used_delta_mb"),
+            "test_duration_s": results["test_duration_s"],
             "kernel": environment.get("kernel"),
         }
         try:

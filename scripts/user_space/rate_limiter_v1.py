@@ -7,6 +7,7 @@ import shutil
 import sys
 import signal
 import atexit
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -83,6 +84,70 @@ def _cpu_deltas(before: dict, after: dict) -> dict:
         "irq_pct": (after["irq"] - before["irq"]) / total_delta * 100,
         "context_switches": after["ctxt"] - before["ctxt"],
     }
+
+
+def _read_meminfo() -> dict:
+    """Reads /proc/meminfo (same source as `free`). Snapshot taken before
+    and after the benchmark, exactly like _read_proc_stat() for CPU, so
+    RAM usage is attributable to this run and comparable across the
+    netfilter/tc and XDP/eBPF stacks (see _ram_deltas)."""
+    values = {}
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                parts = line.split(":")
+                if len(parts) != 2:
+                    continue
+                key = parts[0].strip()
+                if key in ("MemTotal", "MemAvailable"):
+                    values[key] = int(parts[1].strip().split()[0])  # kB
+    except OSError:
+        pass
+    return values
+
+
+def _ram_deltas(before: dict, after: dict) -> dict:
+    """Mirrors _cpu_deltas(): used_mb computed identically at both ends of
+    the run, plus the delta and used_pct -- standardized RAM metric shared
+    by every module on both stacks."""
+    def _used_mb(snap):
+        total = snap.get("MemTotal")
+        avail = snap.get("MemAvailable")
+        if not total or avail is None:
+            return None
+        return (total - avail) / 1024.0
+
+    before_mb = _used_mb(before)
+    after_mb = _used_mb(after)
+    total_kb = after.get("MemTotal") or before.get("MemTotal")
+    return {
+        "ram_used_before_mb": before_mb,
+        "ram_used_after_mb": after_mb,
+        "ram_used_delta_mb": (after_mb - before_mb) if before_mb is not None and after_mb is not None else None,
+        "ram_used_pct": (after_mb / (total_kb / 1024.0) * 100) if after_mb is not None and total_kb else None,
+    }
+
+
+def _run_warmup(server_ip: str, port: int, duration: int = 2):
+    """Warm-up pass, discarded from the measured results: short ping burst
+    + short iperf3 TCP burst against the same target/port used for the
+    real measurements below. Populates ARP/neighbor cache and conntrack
+    and lets CPU frequency scaling settle, so the first measured
+    repetition isn't penalized relative to later ones. Run identically
+    (same target/port/duration) on the XDP/eBPF side (main_xdp.py) so
+    warm-up itself is never a source of asymmetry between the two stacks."""
+    print(f"\n--- Warm-up ({duration}s, résultats ignorés) ---")
+    try:
+        subprocess.run(["ping", "-c", "2", "-W", "2", server_ip], capture_output=True, timeout=10)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    if shutil.which("iperf3"):
+        try:
+            subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-J"],
+                            capture_output=True, timeout=duration + 10)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    time.sleep(1)  # stabilisation post warm-up, identique côté XDP/eBPF
 
 
 def _run_pps_probe(server_ip: str, port: int, duration: int = 3, packet_len: int = 64):
@@ -250,6 +315,9 @@ def test(iface):
     profile_settings = get_profile_settings(TRAFFIC_PROFILE)
     duration = profile_settings["duration"]
     streams = profile_settings["streams"]
+    test_start = time.monotonic()
+
+    _run_warmup(SERVER_IP, IPERF_PORT, duration=2)
 
     before_list = []
     after_list = []
@@ -302,6 +370,13 @@ def test(iface):
 
     before_bitrate = sum(before_list) / len(before_list) if before_list else None
     after_bitrate = sum(after_list) / len(after_list) if after_list else None
+    # Standardized packet-loss/pps metrics (shared across all modules on
+    # both stacks): derived from the UDP pps probe, taken while the limit
+    # is still active, same as the "after" throughput measurement.
+    packet_loss_pct = None
+    if pps_probe.get("packets") and pps_probe.get("lost_packets") is not None:
+        total_sent = pps_probe["packets"] + pps_probe["lost_packets"]
+        packet_loss_pct = (pps_probe["lost_packets"] / total_sent * 100) if total_sent else None
     results = {
         "stack": STACK,
         "target": SERVER_IP,
@@ -313,12 +388,16 @@ def test(iface):
         "concurrent_users": CONCURRENT_USERS,
         "before_limit_mbps": before_bitrate,
         "after_limit_mbps": after_bitrate,
+        "throughput_mbps": after_bitrate,  # standardized alias (shared across modules/stacks)
         "reduction_mbps": (before_bitrate - after_bitrate) if before_bitrate is not None and after_bitrate is not None else None,
         "tc_qdisc": "\n---\n".join(qdisc_states),
         "before_details": before_details,
         "after_details": after_details,
         "pps_probe": pps_probe,
+        "pps": pps_probe.get("pps"),  # standardized alias
+        "packet_loss_pct": packet_loss_pct,  # standardized alias
         "concurrent_clients": concurrent_clients,
+        "test_duration_s": round(time.monotonic() - test_start, 3),
     }
     print("\n--- Résultats rate limiter ---")
     print(json.dumps(results, indent=2))
@@ -374,12 +453,15 @@ if __name__ == "__main__":
         iface = get_interface()
         _iface_for_cleanup = iface
         cpu_before = _read_proc_stat()
+        ram_before = _read_meminfo()
         try:
             results = test(iface)
         finally:
             cpu_after = _read_proc_stat()
+            ram_after = _read_meminfo()
             _safe_cleanup()
         results["cpu"] = _cpu_deltas(cpu_before, cpu_after)
+        results["ram"] = _ram_deltas(ram_before, ram_after)
         results["environment"] = environment
 
         try:
@@ -399,11 +481,16 @@ if __name__ == "__main__":
             "rate_limit": results["rate_limit"],
             "before_limit_mbps": results["before_limit_mbps"],
             "after_limit_mbps": results["after_limit_mbps"],
+            "throughput_mbps": results["throughput_mbps"],
             "reduction_mbps": results["reduction_mbps"],
             "pps_probe_pps": results["pps_probe"].get("pps"),
+            "packet_loss_pct": results["packet_loss_pct"],
             "concurrent_aggregate_mbps": (results["concurrent_clients"] or {}).get("aggregate_mbps"),
             "cpu_softirq_pct": results["cpu"].get("softirq_pct"),
             "cpu_context_switches": results["cpu"].get("context_switches"),
+            "ram_used_after_mb": results["ram"].get("ram_used_after_mb"),
+            "ram_used_delta_mb": results["ram"].get("ram_used_delta_mb"),
+            "test_duration_s": results["test_duration_s"],
             "kernel": environment.get("kernel"),
         }
         try:
