@@ -6,10 +6,14 @@
 #define MAX_PORTS 16
 
 #define HTTP_PORT_DEFAULT 80
-#define MAX_SCAN 192   
-#define SIG_LEN  20    
+#define MAX_SCAN 192
+// BUGFIX : était fixé à 20, mais la signature "malicious_payload_test"
+// (envoyée par main_xdp.py / dpi_v1.py / main_v1.py) fait 22 octets. Toute
+// valeur >= la plus longue signature réellement utilisée doit tenir ici.
+// 24 laisse une marge sans grossir excessivement SCAN_BUF_SIZE.
+#define SIG_LEN  24
 #define NUM_SIGS 3
-#define SCAN_BUF_SIZE (MAX_SCAN + SIG_LEN) // 212 octets, tient largement sur la pile BPF
+#define SCAN_BUF_SIZE (MAX_SCAN + SIG_LEN) // 216 octets, tient largement sur la pile BPF
 
 struct fw_bucket {
     __u64 tokens;
@@ -111,6 +115,27 @@ struct {
     __type(key, __u32);
     __type(value, __u64);
 } dpi_stats SEC(".maps");
+
+// BUGFIX (stack combinée trop grande en mode combined) : le buffer de scan
+// DPI (SCAN_BUF_SIZE = 216 octets) était déclaré comme tableau local sur la
+// pile de run_dpi(). Comme run_dpi() est __always_inline, ces 216 octets
+// se retrouvaient dans la frame de xdp_combined_stack elle-même, laquelle
+// s'additionne à celles de match_one_signature() et scan_cb() (callback de
+// bpf_loop()) dans le calcul de "combined stack size" du vérifieur
+// (limite : 512 octets pour la chaîne d'appels). D'où l'erreur :
+//   "combined stack size of 3 calls is 640. Too large"
+// En sortant ce buffer vers une map PERCPU_ARRAY à une seule entrée,
+// bpf_xdp_load_bytes() écrit dans la mémoire de la map au lieu de la pile,
+// ce qui retire ~216 octets de la frame principale et fait repasser le
+// total sous la limite. PERCPU évite tout partage entre CPU (pas besoin de
+// lock, chaque CPU a sa propre copie), ce qui convient bien à un buffer de
+// scratch réinitialisé à chaque paquet.
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u8[SCAN_BUF_SIZE]);
+} dpi_scan_buf SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -288,6 +313,8 @@ static __always_inline int run_rate_limiter(struct xdp_md *ctx, struct hdr_curso
 struct match_ctx {
     __u8 *buf;
     __u8 *sig;
+    __u32 sig_len; // BUGFIX : longueur RÉELLE de la signature (<= SIG_LEN),
+                    // voir la note dans scan_cb() ci-dessous.
     int   found;
 };
 
@@ -313,10 +340,15 @@ static long scan_cb(__u32 index, void *ctx) {
 
     __u8 *cur = m->buf + index;
 
+    // BUGFIX : ne compare que les m->sig_len premiers octets (la signature
+    // réelle) ; au-delà, on compare cur[i] à lui-même (contribution nulle à
+    // `diff`) au lieu de comparer contre le padding \x00 de m->sig.
     __u64 diff = 0;
     #pragma clang loop unroll(full)
-    for (int i = 0; i < SIG_LEN; i++)
-        diff |= (__u64)(cur[i] ^ m->sig[i]);
+    for (int i = 0; i < SIG_LEN; i++) {
+        __u8 expected = (i < (int)m->sig_len) ? m->sig[i] : cur[i];
+        diff |= (__u64)(cur[i] ^ expected);
+    }
 
     if (diff == 0) {
         m->found = 1;
@@ -337,11 +369,15 @@ static long scan_cb(__u32 index, void *ctx) {
 static __noinline int match_one_signature(__u8 *buf, __u32 buf_len, __u32 sig_idx) {
     __u8 *sig = bpf_map_lookup_elem(&signatures, &sig_idx);
     __u32 *len_ptr = bpf_map_lookup_elem(&sig_lens, &sig_idx);
-    if (!sig || !len_ptr || *len_ptr != SIG_LEN) return 0; // exige un padding exact
-    if (buf_len < SIG_LEN) return 0;
+    // BUGFIX : voir dpi.c -- l'ancienne condition `*len_ptr != SIG_LEN`
+    // empêchait toute détection, quelles que soient les données reçues.
+    if (!sig || !len_ptr) return 0;
+    __u32 len = *len_ptr;
+    if (len == 0 || len > SIG_LEN) return 0;
+    if (buf_len < len) return 0;
 
-    struct match_ctx mctx = { .buf = buf, .sig = sig, .found = 0 };
-    __u32 nr_loops = buf_len - SIG_LEN + 1;
+    struct match_ctx mctx = { .buf = buf, .sig = sig, .sig_len = len, .found = 0 };
+    __u32 nr_loops = buf_len - len + 1;
     bpf_loop(nr_loops, scan_cb, &mctx, 0);
     return mctx.found;
 }
@@ -382,11 +418,15 @@ static __always_inline int run_dpi(struct xdp_md *ctx, struct hdr_cursor *nh, vo
     // rejette l'appel avec "invalid zero-sized read".
     asm volatile("" : "+r"(avail));
 
-    // Copie la fenêtre de scan dans un buffer local (non-paquet) via un
-    // seul appel d'assistance. bpf_xdp_load_bytes() fait son propre
-    // bornage côté noyau, donc le vérifieur ne voit qu'un seul appel, pas
-    // N lectures paquet déroulées. Nécessite kernel >= 5.10.
-    __u8 buf[SCAN_BUF_SIZE] = {};
+    // Copie la fenêtre de scan dans un buffer NON-pile (map PERCPU_ARRAY,
+    // voir dpi_scan_buf ci-dessus) via un seul appel d'assistance.
+    // bpf_xdp_load_bytes() fait son propre bornage côté noyau, donc le
+    // vérifieur ne voit qu'un seul appel, pas N lectures paquet déroulées.
+    // Nécessite kernel >= 5.10.
+    __u32 buf_key = 0;
+    __u8 *buf = bpf_map_lookup_elem(&dpi_scan_buf, &buf_key);
+    if (!buf) { dpi_bump(0, 1); return XDP_PASS; }
+
     __u32 pkt_off = (__u32)((long)payload - (long)((void *)(long)ctx->data));
 
     if (avail == 0) {

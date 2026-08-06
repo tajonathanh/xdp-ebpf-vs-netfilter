@@ -52,7 +52,15 @@ sudo python3 main_xdp.py <SERVER_IP> <INTERFACE>
 - `INTERFACE` : interface réseau sur laquelle attacher le hook XDP.
 - `TRAFFIC_PROFILE` : `simple`, `saturated`, ou `malicious`. Ce profil est sélectionné interactivement par le script.
 
-`main_xdp.py` vérifie le support XDP/noyau, charge l'objet `.o`, configure les maps, exécute le plan de trafic, lit les compteurs, puis détache proprement le hook.
+Après le test de connectivité, `main_xdp.py` demande de choisir la protection à évaluer :
+
+1. Firewall isolé (`firewall.o`)
+2. DPI isolé (`dpi.o`)
+3. Rate limiter isolé (`rate_limiter.o`)
+4. Mode séquentiel (1, puis 2, puis 3 à la suite, avec un résumé agrégé)
+5. Mode combiné global (pile complète `combined.o`)
+
+Pour chaque module choisi, `main_xdp.py` vérifie le support XDP/noyau, charge l'objet `.o`, configure les maps, exécute le plan de trafic (`REPEATS` répétitions), lit les compteurs noyau, puis détache proprement le hook.
 
 ## Variables d'environnement communes
 
@@ -177,6 +185,6 @@ La sortie doit être `5.17` ou supérieure pour que `dpi.c` et `combined.c` puis
 
 ## Fichiers de documentation
 
-- `etat_du_projet.md` : état d'avancement, corrections, limites et prochaines étapes
+- `etat_du_projet.md` : état d'avancement, corrections, limites et prochaines étapes. *(Non fourni lors de cette relecture de cohérence — à mettre à jour manuellement avec les 5 correctifs listés dans "Notes de correction" ci-dessus si ce fichier existe dans votre dépôt.)*
 - `scripts/user_space/parameters.md` : paramètres et justification pour la stack `netfilter_tc`
 - `scripts/eBPF/parameters.md` : paramètres et justification pour la stack `xdp_ebpf`

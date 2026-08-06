@@ -1,9 +1,14 @@
 #include "common.h"
 
 #define HTTP_PORT_DEFAULT 80
-#define MAX_SCAN 192   
-#define SIG_LEN  20    
+#define MAX_SCAN 192
+// BUGFIX : était fixé à 20, mais la signature "malicious_payload_test"
+// (envoyée par main_xdp.py / dpi_v1.py / main_v1.py) fait 22 octets. Toute
+// valeur >= la plus longue signature réellement utilisée doit tenir ici.
+// 24 laisse une marge sans grossir excessivement SCAN_BUF_SIZE.
+#define SIG_LEN  24
 #define NUM_SIGS 3
+#define SCAN_BUF_SIZE (MAX_SCAN + SIG_LEN) // 216 bytes
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -40,16 +45,39 @@ struct {
     __type(value, __u64);
 } dpi_stats SEC(".maps");
 
+// BUGFIX (pile combinée trop grande) : le buffer de scan (SCAN_BUF_SIZE =
+// 216 octets) était déclaré comme tableau local sur la pile de xdp_dpi().
+// Il s'ajoutait aux frames de match_one_signature() et scan_cb() (callback
+// de bpf_loop()) dans le calcul de "combined stack size" du vérifieur
+// (limite : 512 octets pour la chaîne d'appels), d'où :
+//   "combined stack size of 3 calls is 592. Too large"
+// En sortant ce buffer vers une map PERCPU_ARRAY à une seule entrée,
+// bpf_xdp_load_bytes() écrit dans la mémoire de la map au lieu de la pile,
+// ce qui retire ~216 octets de la frame de xdp_dpi et fait repasser le
+// total sous la limite. PERCPU évite tout partage/lock entre CPU, adapté
+// à un buffer de scratch réinitialisé à chaque paquet.
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u8[SCAN_BUF_SIZE]);
+} dpi_scan_buf SEC(".maps");
+
 static __always_inline void bump(void *map, __u32 idx) {
     __u64 *v = bpf_map_lookup_elem(map, &idx);
     if (v) __sync_fetch_and_add(v, 1);
 }
 
-#define SCAN_BUF_SIZE (MAX_SCAN + SIG_LEN) // 212 bytes, fits comfortably on the BPF stack
-
 struct match_ctx {
     __u8 *buf;   // local (non-packet) buffer, already bounds-checked once
     __u8 *sig;
+    __u32 sig_len; // BUGFIX : longueur RÉELLE de la signature (<= SIG_LEN).
+                   // Sans ce champ, la comparaison portait sur les SIG_LEN
+                   // octets complets, y compris le padding \x00 ajouté côté
+                   // Python -- une signature plus courte que SIG_LEN ne
+                   // pouvait donc matcher que si elle était suivie, dans le
+                   // payload capturé, d'autant d'octets NUL, ce qui
+                   // n'arrive jamais dans une requête HTTP réelle.
     int   found;
 };
 
@@ -74,10 +102,17 @@ static long scan_cb(__u32 index, void *ctx) {
 
     __u8 *cur = m->buf + index;
 
+    // BUGFIX : ne compare que les m->sig_len premiers octets (la signature
+    // réelle) ; au-delà, on compare cur[i] à lui-même (contribution nulle à
+    // `diff`) au lieu de comparer contre le padding \x00 de m->sig. Le tour
+    // de boucle reste déroulé sur une constante (SIG_LEN) pour le vérifieur,
+    // seule la borne testée à l'intérieur est dynamique.
     __u64 diff = 0;
     #pragma clang loop unroll(full)
-    for (int i = 0; i < SIG_LEN; i++)
-        diff |= (__u64)(cur[i] ^ m->sig[i]);
+    for (int i = 0; i < SIG_LEN; i++) {
+        __u8 expected = (i < (int)m->sig_len) ? m->sig[i] : cur[i];
+        diff |= (__u64)(cur[i] ^ expected);
+    }
 
     if (diff == 0) {
         m->found = 1;
@@ -104,11 +139,23 @@ static long scan_cb(__u32 index, void *ctx) {
 static __noinline int match_one_signature(__u8 *buf, __u32 buf_len, __u32 sig_idx) {
     __u8 *sig = bpf_map_lookup_elem(&signatures, &sig_idx);
     __u32 *len_ptr = bpf_map_lookup_elem(&sig_lens, &sig_idx);
-    if (!sig || !len_ptr || *len_ptr != SIG_LEN) return 0; // exige un padding exact
-    if (buf_len < SIG_LEN) return 0;
+    // BUGFIX : l'ancienne condition `*len_ptr != SIG_LEN` exigeait une
+    // longueur de signature strictement égale à SIG_LEN. Aucune des 3
+    // signatures réelles ("malicious_payload_test"=22, "sqlmap"=6,
+    // "union select"=12 octets) n'était égale à l'ancien SIG_LEN=20 : cette
+    // fonction retournait donc TOUJOURS 0, et xdp_dpi() ne détectait jamais
+    // rien, quel que soit le trafic envoyé (voir sig_lens rempli avec la
+    // vraie longueur par main_xdp.py -- configure_dpi_maps()).
+    if (!sig || !len_ptr) return 0;
+    __u32 len = *len_ptr;
+    if (len == 0 || len > SIG_LEN) return 0;
+    if (buf_len < len) return 0;
 
-    struct match_ctx mctx = { .buf = buf, .sig = sig, .found = 0 };
-    __u32 nr_loops = buf_len - SIG_LEN + 1;
+    struct match_ctx mctx = { .buf = buf, .sig = sig, .sig_len = len, .found = 0 };
+    // Fenêtre glissante bornée par la longueur RÉELLE de la signature (et
+    // non plus par SIG_LEN), pour que la dernière position testée soit
+    // toujours valide même quand len < SIG_LEN.
+    __u32 nr_loops = buf_len - len + 1;
     bpf_loop(nr_loops, scan_cb, &mctx, 0);
     return mctx.found;
 }
@@ -163,11 +210,16 @@ int xdp_dpi(struct xdp_md *ctx) {
     // `avail` comme une valeur concrète à cet endroit précis du flot.
     asm volatile("" : "+r"(avail));
 
-    // Copy the scan window into a local (non-packet) buffer via a single
-    // helper call. bpf_xdp_load_bytes() does its own bounds checking in
-    // the kernel, so the verifier just sees one call, not N unrolled
-    // packet reads. Requires kernel >= 5.10.
-    __u8 buf[SCAN_BUF_SIZE] = {};
+    // Copy the scan window into a NON-stack buffer (PERCPU_ARRAY map, see
+    // dpi_scan_buf above) via a single helper call. bpf_xdp_load_bytes()
+    // does its own bounds checking in the kernel, so the verifier just
+    // sees one call, not N unrolled packet reads. Requires kernel >= 5.10.
+    __u32 buf_key = 0;
+    __u8 *buf = bpf_map_lookup_elem(&dpi_scan_buf, &buf_key);
+    if (!buf) {
+        bump(&dpi_stats, 0);
+        return XDP_PASS;
+    }
     __u32 pkt_off = (__u32)((long)payload - (long)data);
 
     // Test de nullité séparé de l'appel : quand les deux étaient combinés

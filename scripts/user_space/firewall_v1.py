@@ -302,7 +302,13 @@ def setup():
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", "80", "-m", "conntrack", "--ctstate", "NEW", "-m", "limit", "--limit", "20/min", "--limit-burst", "10", "-j", "ACCEPT"])
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", "80", "-m", "conntrack", "--ctstate", "NEW", "-j", "DROP"])
 
-print(f"[firewall_v1] Règles stateful appliquées pour le profil {TRAFFIC_PROFILE} sur {INTERFACE}")
+    # BUGFIX : ce print n'était pas indenté (colonne 0), donc en dehors de
+    # setup(). Il s'exécutait au chargement du module (import), avant même
+    # _check_sudo()/setup(), et affichait un message trompeur affirmant que
+    # les règles étaient déjà appliquées avant qu'elles ne le soient
+    # réellement. Il est maintenant la dernière instruction de setup(),
+    # exécutée une fois les règles iptables effectivement posées.
+    print(f"[firewall_v1] Règles stateful appliquées pour le profil {TRAFFIC_PROFILE} sur {INTERFACE}")
 
 
 def _parse_ping_latency(output):

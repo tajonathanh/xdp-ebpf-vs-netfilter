@@ -26,6 +26,19 @@ def _get_server_ip():
     return os.environ.get("SERVER_IP", "10.0.0.2")
 
 
+def _get_interface():
+    """BUGFIX : dpi_v1.py ne suit pas d'interface réseau pour son propre
+    fonctionnement (DPI par iptables, indépendante de l'interface), mais le
+    schéma CSV commun aux 4 modules (voir parameters.md) inclut une colonne
+    'interface' -- et le bloc __main__ plus bas lisait déjà results["interface"]
+    sans que cette clé n'existe jamais dans results, ce qui faisait planter
+    le script (KeyError) juste avant l'écriture du CSV. On l'ajoute donc ici,
+    par cohérence avec firewall_v1.py / rate_limiter_v1.py / main_v1.py."""
+    if len(sys.argv) > 2:
+        return sys.argv[2]
+    return os.environ.get("INTERFACE", "enp0s8")
+
+
 def _get_profile():
     env_profile = os.environ.get("TRAFFIC_PROFILE", "").strip().lower()
     if env_profile:
@@ -40,6 +53,7 @@ def _get_profile():
 
 
 SERVER_IP = _get_server_ip()
+INTERFACE = _get_interface()
 HTTP_PORT = int(os.environ.get("HTTP_PORT", "80"))
 # Optional: only used by the HTTPS bypass demo below. Requires a TLS
 # listener on the remote server (see parameters.md "Requirements for the
@@ -393,6 +407,7 @@ def test():
         "target": SERVER_IP,
         "traffic_profile": TRAFFIC_PROFILE,
         "repeats": REPEATS,
+        "interface": INTERFACE,
         "port": HTTP_PORT,
         "concurrent_users": CONCURRENT_USERS,
         "capture_files": capture_files,

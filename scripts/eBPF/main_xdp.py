@@ -11,6 +11,24 @@ bpftool, basés sur libbpf), et les maps sont manipulées via 'bpftool map'.
 import os
 import sys
 import time
+
+# BUGFIX (limiteurs jamais actifs) : les seaux à jetons du firewall
+# (http_conn_bkt) et du rate limiter (rl_bucket) stockent un timestamp
+# "last_refill_ns" qui est ensuite comparé, côté eBPF, à bpf_ktime_get_ns()
+# -- une horloge MONOTONE (temps depuis le boot), pas l'horloge murale.
+# Initialiser ce champ avec time.time_ns() (epoch Unix, ~1.79e18 ns en 2026)
+# alors que bpf_ktime_get_ns() ne vaut que ~1e13-1e14 ns fait déborder le
+# calcul "now - last_refill_ns" (soustraction non signée, now << last_refill_ns)
+# en une valeur aberrante d'environ 584 ans, qui elle-même fait déborder le
+# calcul "rate * elapsed / 1e9" -- le seau se retrouve alors systématiquement
+# recapé à `burst` (plein) à chaque paquet, donc plus aucun paquet n'est
+# jamais droppé, quel que soit le débit réel. Symptôme observé : 0 drop dans
+# rl_stats/kstat_fw_http_conn_bucket_rejected, débit "après limite" parfois
+# supérieur au débit "avant limite".
+# Correctif : utiliser la même base d'horloge que bpf_ktime_get_ns(), à
+# savoir CLOCK_MONOTONIC, partout où last_refill_ns est initialisé/réinitialisé.
+def _monotonic_ns() -> int:
+    return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
 import json
 import csv
 import struct
@@ -414,7 +432,7 @@ def configure_firewall_maps(loader: XdpProgram, profile="simple"):
         loader.update("config", struct.pack("<I", 0), struct.pack("<I", 1 if settings["allow_icmp"] else 0))  # CFG_ALLOW_ICMP
         loader.update("config", struct.pack("<I", 1), struct.pack("<I", 1 if settings["protect_http"] else 0))  # CFG_PROTECT_HTTP
         loader.update("http_conn_bkt", struct.pack("<I", 0),
-                      struct.pack("<QQ", 10, time.time_ns()))
+                      struct.pack("<QQ", 10, _monotonic_ns()))
         print(f"[*] Configuration du pare-feu appliquée (profil {profile} : "
               f"ICMP {'autorisé' if settings['allow_icmp'] else 'bloqué'}, "
               f"HTTP rate-limité={'oui' if settings['protect_http'] else 'non'}, "
@@ -428,9 +446,19 @@ def configure_dpi_maps(loader: XdpProgram, profile="simple"):
     try:
         loader.update("http_port_cfg", struct.pack("<I", 0), struct.pack("<I", HTTP_PORT))
 
+        # BUGFIX : le buffer côté noyau (signatures[], SIG_LEN dans dpi.c /
+        # combined.c) doit être assez grand pour la plus longue signature
+        # SANS la tronquer. "malicious_payload_test" fait 22 octets ; un
+        # padding à 20 la tronquait silencieusement en "malicious_payload_te"
+        # ET, combiné à un bug côté C (voir dpi.c), empêchait toute
+        # détection quel que soit le trafic envoyé. SIG_MAP_LEN doit rester
+        # égal à SIG_LEN défini dans dpi.c / combined.c.
+        SIG_MAP_LEN = 24
         sigs = [b"malicious_payload_test", b"sqlmap", b"union select"]
         for idx, sig in enumerate(sigs):
-            padded = sig.ljust(20, b"\x00")[:20]
+            if len(sig) > SIG_MAP_LEN:
+                raise RuntimeError(f"signature DPI '{sig}' ({len(sig)} octets) dépasse SIG_MAP_LEN={SIG_MAP_LEN}")
+            padded = sig.ljust(SIG_MAP_LEN, b"\x00")[:SIG_MAP_LEN]
             loader.update("signatures", struct.pack("<I", idx), padded)
             loader.update("sig_lens", struct.pack("<I", idx), struct.pack("<I", len(sig)))
         print("[*] Signatures DPI chargées.")
@@ -442,11 +470,17 @@ def _rate_limiter_profile_settings(profile):
     converties de la notation tc (mbit, k) vers des octets/s et octets
     bruts attendus par rl_config (rate_limiter.c travaille en octets, pas
     en bits)."""
+    # BUGFIX (limite 8x trop permissive) : rl_config attend un débit en
+    # OCTETS/s (voir rate_limiter.c / combined.c), mais ces valeurs reprenaient
+    # telle quelle la valeur numérique du libellé "mbit" (mégaBITS/s) sans la
+    # diviser par 8 -- un profil "8mbit" limitait donc en réalité à 64 Mbit/s,
+    # pas 8 Mbit/s, ce qui ne correspondait plus au "8mbit" réellement
+    # appliqué par tc côté rate_limiter_v1.py/main_v1.py.
     return {
-        "simple": {"rate_bps": 8_000_000, "burst_bytes": 32 * 1024},      # 8mbit, burst 32k
-        "saturated": {"rate_bps": 2_000_000, "burst_bytes": 16 * 1024},   # 2mbit, burst 16k
-        "malicious": {"rate_bps": 1_000_000, "burst_bytes": 8 * 1024},    # 1mbit, burst 8k
-    }.get(profile, {"rate_bps": 8_000_000, "burst_bytes": 32 * 1024})
+        "simple": {"rate_bps": 1_000_000, "burst_bytes": 32 * 1024},      # 8mbit, burst 32k
+        "saturated": {"rate_bps": 250_000, "burst_bytes": 16 * 1024},     # 2mbit, burst 16k
+        "malicious": {"rate_bps": 125_000, "burst_bytes": 8 * 1024},      # 1mbit, burst 8k
+    }.get(profile, {"rate_bps": 1_000_000, "burst_bytes": 32 * 1024})
 
 def configure_rate_limiter_maps(loader: XdpProgram, profile="simple"):
     if not loader.has_map("rl_config"):
@@ -459,7 +493,7 @@ def configure_rate_limiter_maps(loader: XdpProgram, profile="simple"):
         loader.update("rl_config", struct.pack("<I", 1), struct.pack("<Q", burst))
         loader.update("rl_config", struct.pack("<I", 2), struct.pack("<Q", IPERF_PORT))
         loader.update("rl_bucket", struct.pack("<I", 0),
-                      struct.pack("<qQ", burst, time.time_ns()))
+                      struct.pack("<qQ", burst, _monotonic_ns()))
         print(f"[*] Limiteur de débit actif sur port {IPERF_PORT} (profil {profile} : "
               f"{rate * 8 / 1_000_000:.0f} Mbit/s, burst {burst} octets).")
     except (KeyError, RuntimeError) as e:
@@ -601,10 +635,18 @@ def check():
 
     return ok
 
-def _run_curl(agent_signature: str = None) -> bool:
-    cmd = ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-m", "3", f"http://{SERVER_IP}:{HTTP_PORT}/"]
-    if agent_signature:
-        cmd.extend(["-A", agent_signature])
+def _run_curl(payload: str = None) -> bool:
+    """BUGFIX (cohérence) : injectait la signature via l'en-tête User-Agent
+    (curl -A) alors que la stack netfilter_tc (main_v1.py::_run_curl_dpi,
+    dpi_v1.py::_malicious_request) l'injecte dans la query string de l'URL
+    ('?probe=<payload>'). Les deux stacks sont censées rejouer EXACTEMENT
+    le même trafic (voir README : "même plan de trafic") pour rester
+    comparables -- ce n'était pas le cas ici. Alignement sur le même format
+    de requête que côté user_space."""
+    url = f"http://{SERVER_IP}:{HTTP_PORT}/"
+    if payload:
+        url += f"?probe={payload}"
+    cmd = ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-m", "3", url]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
         return res.stdout.strip() == "200"
@@ -695,7 +737,13 @@ def execute_traffic_plan(profile, module_name, loader=None, repeat_index=0, tota
         params = _dpi_test_params(profile)
         dpi_signatures = ["malicious_payload_test", "sqlmap", "union select"]
         try:
-            benign_args = [("Mozilla/5.0 (Benign)",) for _ in range(params["benign_count"])]
+            # BUGFIX (cohérence) : le trafic bénin ne doit porter aucune
+            # charge utile, exactement comme _benign_request() dans
+            # dpi_v1.py / _run_curl_dpi(None) dans main_v1.py (requête sur
+            # l'URL nue). L'ancien "Mozilla/5.0 (Benign)" (auparavant un
+            # user-agent) serait désormais interprété comme une valeur de
+            # ?probe=... par _run_curl si on le laissait tel quel.
+            benign_args = [(None,) for _ in range(params["benign_count"])]
             # Comme dpi_v1.py : malicious_count répétitions de CHACUNE des 3
             # signatures, pas malicious_count requêtes au total.
             malicious_args = [(sig,) for _ in range(params["malicious_count"]) for sig in dpi_signatures]
@@ -718,7 +766,7 @@ def execute_traffic_plan(profile, module_name, loader=None, repeat_index=0, tota
             try:
                 loader.update("rl_config", struct.pack("<I", 0), struct.pack("<Q", 10_000_000_000))
                 loader.update("rl_config", struct.pack("<I", 1), struct.pack("<Q", 10_000_000_000))
-                loader.update("rl_bucket", struct.pack("<I", 0), struct.pack("<qQ", 10_000_000_000, time.time_ns()))
+                loader.update("rl_bucket", struct.pack("<I", 0), struct.pack("<qQ", 10_000_000_000, _monotonic_ns()))
             except (KeyError, RuntimeError) as e:
                 print(f"[!] Impossible de lever temporairement la limite ({e}).")
 
@@ -735,7 +783,7 @@ def execute_traffic_plan(profile, module_name, loader=None, repeat_index=0, tota
             try:
                 loader.update("rl_config", struct.pack("<I", 0), struct.pack("<Q", rl_settings["rate_bps"]))
                 loader.update("rl_config", struct.pack("<I", 1), struct.pack("<Q", rl_settings["burst_bytes"]))
-                loader.update("rl_bucket", struct.pack("<I", 0), struct.pack("<qQ", rl_settings["burst_bytes"], time.time_ns()))
+                loader.update("rl_bucket", struct.pack("<I", 0), struct.pack("<qQ", rl_settings["burst_bytes"], _monotonic_ns()))
             except (KeyError, RuntimeError) as e:
                 print(f"[!] Impossible de réappliquer la limite ({e}).")
 
