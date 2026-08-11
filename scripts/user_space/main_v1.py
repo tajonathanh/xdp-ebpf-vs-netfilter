@@ -445,6 +445,17 @@ def _reset_network_state():
     empêcher les commandes de nettoyage suivantes de s'exécuter.
     """
     reset_cmds = [
+        # IMPORTANT : restaurer la policy par défaut AVANT de flush les
+        # règles. run_combined_mode() fait "iptables -P INPUT DROP" puis
+        # ajoute des règles ACCEPT ciblées ; "iptables -F" seul ne touche
+        # jamais la policy par défaut d'une chaîne (voir iptables(8)), donc
+        # sans ces lignes on se retrouvait avec une chaîne INPUT vide mais
+        # une policy toujours à DROP -- plus aucun paquet entrant accepté
+        # (ping, DNS, HTTP...) tant qu'on ne relance pas "iptables -P INPUT
+        # ACCEPT" à la main.
+        ["sudo", "iptables", "-P", "INPUT", "ACCEPT"],
+        ["sudo", "iptables", "-P", "FORWARD", "ACCEPT"],
+        ["sudo", "iptables", "-P", "OUTPUT", "ACCEPT"],
         ["sudo", "iptables", "-F"],
         ["sudo", "ufw", "--force", "reset"],
         ["sudo", "tc", "qdisc", "del", "dev", INTERFACE, "root"],

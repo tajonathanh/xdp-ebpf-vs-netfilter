@@ -35,6 +35,7 @@ import struct
 import socket
 import signal
 import atexit
+import shlex
 import subprocess
 import shutil
 import statistics
@@ -56,6 +57,17 @@ IPERF_PORT = int(os.environ.get("IPERF_PORT", "5201"))
 
 CONCURRENT_USERS = int(os.environ.get("CONCURRENT_USERS", "1"))
 REPEATS = int(os.environ.get("REPEATS", "3"))
+
+# SSH_USER : si renseigné, active le déclenchement à distance du test DPI
+# (voir _run_curl_via_peer) -- les requêtes HTTP malveillantes sont alors
+# émises DEPUIS SSH_HOST (par défaut SERVER_IP) VERS ce DUT, au lieu de
+# l'inverse, pour que la charge utile traverse le hook XDP en ingress
+# (voir la discussion sur la direction du trafic egress/ingress). Laisser
+# vide désactive ce mode et revient au comportement précédent
+# (_run_curl, requête locale -> SERVER_IP, invisible pour un hook XDP
+# natif attaché sur ce même DUT).
+SSH_USER = os.environ.get("SSH_USER", "")
+SSH_HOST = os.environ.get("SSH_HOST", SERVER_IP)
 
 # Force la création du dossier results dans le répertoire courant (celui du script)
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
@@ -81,20 +93,32 @@ MASTER_FIELDNAMES = [
 ]
 
 
-def _append_master_row(row: dict):
+def _append_master_row(row: dict) -> bool:
     """Append one flattened row to master_results.csv (create with header
     on first call). Safe to call every run: this file is additive only,
-    it is never truncated or rewritten."""
+    it is never truncated or rewritten.
+
+    BUGFIX : recrée RESULTS_DIR au besoin (mkdir défensif) avant chaque
+    écriture -- si le dossier results/ disparaît en cours d'exécution
+    (suppression manuelle, démontage d'un point de montage, lien
+    symbolique cassé...), toutes les écritures suivantes échouaient
+    silencieusement jusqu'à la fin du script au lieu de se rétablir.
+    Renvoie désormais True/False (au lieu de rien) pour que l'appelant
+    puisse savoir si l'écriture a réellement réussi avant d'afficher un
+    message de succès -- voir le correctif dans run_benchmark_cycle."""
     row = {**{k: None for k in MASTER_FIELDNAMES}, **row}
-    file_exists = MASTER_CSV.exists()
     try:
+        RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+        file_exists = MASTER_CSV.exists()
         with MASTER_CSV.open("a", newline="", encoding="utf-8") as fh:
             writer = csv.DictWriter(fh, fieldnames=MASTER_FIELDNAMES, extrasaction="ignore")
             if not file_exists:
                 writer.writeheader()
             writer.writerow(row)
+        return True
     except OSError as e:
         print(f"[main_xdp] ATTENTION : échec de l'ajout au master CSV ({e}).")
+        return False
 
 # ==========================================
 # NETTOYAGE GLOBAL : Ctrl+C, SIGTERM, ou toute
@@ -255,16 +279,20 @@ def _ram_deltas(before: dict, after: dict) -> dict:
     }
 
 def _run_warmup(server_ip: str, port: int, duration: int = 2):
-    """Identique à _run_warmup côté user_space (rate_limiter_v1.py /
-    firewall_v1.py / dpi_v1.py / main_v1.py) : même cible, même port, même
-    durée -- ping + rafale iperf3 TCP courte, résultats ignorés, exécutée
-    une fois par cycle de benchmark (voir run_benchmark_cycle), APRÈS
-    l'attache du hook XDP et la configuration des maps du module, pour que
-    la toute première répétition mesurée ne soit pas pénalisée par un
-    cache ARP/voisinage froid ou par la montée en fréquence du CPU --
-    exactement le même rôle que côté netfilter/tc, pour que le warm-up
-    lui-même ne devienne jamais une source d'asymétrie entre les deux
-    stacks."""
+    """Même cible, même port, même durée que côté netfilter/tc
+    (rate_limiter_v1.py / firewall_v1.py / dpi_v1.py / main_v1.py) --
+    ping + rafale iperf3 courte, résultats ignorés, exécutée une fois par
+    cycle de benchmark (voir run_benchmark_cycle), APRÈS l'attache du hook
+    XDP et la configuration des maps du module, pour que la toute première
+    répétition mesurée ne soit pas pénalisée par un cache ARP/voisinage
+    froid ou par la montée en fréquence du CPU.
+
+    BUGFIX (2026-08-08, direction du trafic) : ajoute `-R` à la rafale
+    iperf3, comme _run_iperf_client() -- voir sa docstring pour le
+    rationale complet (le hook XDP est ingress-only, donc le warm-up doit
+    lui aussi pré-chauffer le chemin ingress, pas egress). C'est la SEULE
+    différence avec la version netfilter/tc de cette fonction ; le reste
+    (cible, port, durée, pause de stabilisation) est identique."""
     print(f"\n--- Warm-up ({duration}s, résultats ignorés) ---")
     try:
         subprocess.run(["ping", "-c", "2", "-W", "2", server_ip], capture_output=True, timeout=10)
@@ -272,7 +300,7 @@ def _run_warmup(server_ip: str, port: int, duration: int = 2):
         pass
     if shutil.which("iperf3"):
         try:
-            subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-J"],
+            subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-R", "-J"],
                             capture_output=True, timeout=duration + 10)
         except (subprocess.TimeoutExpired, OSError):
             pass
@@ -372,6 +400,31 @@ class XdpProgram:
         if prog_id is None:
             raise RuntimeError("aucun programme XDP détecté après l'attache sur cette interface.")
         self.prog_id = prog_id
+
+        # BUGFIX (2026-08-09) : `ip link set dev IFACE xdp obj ...` (mode
+        # natif) peut retourner un code de sortie 0 alors que le noyau/le
+        # driver a en réalité basculé tout seul en mode générique (SKB) --
+        # observé sur enp0s8 dans une VM (driver virtio-net/e1000 sans
+        # support XDP natif). self.mode se basait uniquement sur ce code
+        # de sortie, donc affichait "native" et l'enregistrait tel quel
+        # dans attach_mode (CSV/JSON) alors que `bpftool net show` (lu
+        # juste ici, net_info) rapportait "generic" -- écart repéré via le
+        # diagnostic bpftool_net_show ajouté le 2026-08-08. Le mode réel
+        # importe pour l'interprétation scientifique (le mode générique
+        # s'exécute plus tard dans la pile réseau, avec des
+        # caractéristiques de performance différentes du mode natif) donc
+        # on fait maintenant confiance à bpftool, la source la plus fiable
+        # disponible, plutôt qu'au code de sortie de `ip link set`.
+        real_mode = _find_key(net_info, "mode")
+        if real_mode == "generic" and self.mode == "native":
+            print(f"[!] ATTENTION : le mode natif a été demandé et 'ip link set' a rapporté un succès, "
+                  f"mais bpftool net show indique que le programme tourne en fait en mode GÉNÉRIQUE (SKB) "
+                  f"sur '{self.iface}'. Le driver de cette interface ne supporte probablement pas XDP natif "
+                  f"(fréquent sur les cartes réseau virtuelles de VM). attach_mode sera corrigé en "
+                  f"conséquence dans les résultats exportés.")
+            self.mode = "generic (SKB)"
+        elif real_mode == "native" and self.mode != "native":
+            self.mode = "native"
 
         res = _run(["bpftool", "-j", "prog", "show", "id", str(prog_id)])
         if res.returncode != 0:
@@ -547,6 +600,109 @@ def _rate_limiter_profile_settings(profile):
         "malicious": {"rate_bps": 125_000, "burst_bytes": 8 * 1024},      # 1mbit, burst 8k
     }.get(profile, {"rate_bps": 1_000_000, "burst_bytes": 32 * 1024})
 
+def _bpftool_net_show(iface: str) -> dict:
+    """Diagnostic uniquement (n'affecte pas le chargement du programme,
+    contrairement à XdpProgram._resolve_maps qui l'utilise aussi) : expose
+    en clair le mode d'attache XDP (native/generic) et l'id du programme,
+    directement dans le JSON exporté, pour éviter d'avoir à relancer
+    manuellement `bpftool net show` après coup."""
+    res = _run(["bpftool", "-j", "net", "show", "dev", iface])
+    if res.returncode != 0:
+        return {"error": (res.stderr or res.stdout).strip()[:300]}
+    try:
+        return json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return {"error": "réponse JSON invalide", "raw": res.stdout[:300]}
+
+
+def _ethtool_gro_status(iface: str) -> dict:
+    """GRO (Generic Receive Offload) fusionne plusieurs segments TCP en un
+    seul gros paquet avant que le driver ne les remonte à la pile réseau.
+    En mode XDP natif, le hook s'exécute normalement AVANT le GRO (donc
+    ceci ne devrait pas expliquer un souci de visibilité), mais c'est une
+    hypothèse simple à écarter -- gardé ici à titre de diagnostic, pas
+    pour changer le comportement du programme."""
+    res = _run(["ethtool", "-k", iface])
+    if res.returncode != 0:
+        return {"error": (res.stderr or res.stdout).strip()[:300]}
+    for line in res.stdout.splitlines():
+        if "generic-receive-offload" in line:
+            return {"generic-receive-offload": line.strip()}
+    return {"generic-receive-offload": "unknown"}
+
+
+def _get_local_ip(iface: str):
+    """Adresse IPv4 locale sur `iface`. Utilisée à deux endroits : le
+    diagnostic de direction du trafic ci-dessous, et _run_curl_via_peer()
+    (pour indiquer à SSH_HOST quelle IP cibler quand on lui demande
+    d'envoyer le trafic DPI vers CE DUT)."""
+    try:
+        res = _run(["ip", "-j", "addr", "show", "dev", iface])
+        if res.returncode == 0:
+            addr_info = json.loads(res.stdout)
+            for entry in addr_info:
+                for a in entry.get("addr_info", []):
+                    if a.get("family") == "inet":
+                        return a.get("local")
+    except (subprocess.TimeoutExpired, OSError, json.JSONDecodeError, IndexError):
+        pass
+    return None
+
+
+def _local_traffic_direction_diagnostic(server_ip: str, iface: str) -> dict:
+    """Diagnostic clé : ce script (main_xdp.py) est TOUJOURS le CLIENT
+    iperf3 (_run_iperf_client / _run_pps_probe / _run_warmup appellent
+    tous `iperf3 -c SERVER_IP`, jamais `-s`). Le trafic de données en
+    volume (avant/après limite) part donc TOUJOURS de cette machine vers
+    SERVER_IP -- c'est du trafic SORTANT (egress) sur `iface`, pas entrant.
+    XDP natif est un hook d'INGRESS uniquement (il s'exécute sur les
+    paquets qui ARRIVENT sur l'interface, jamais sur ceux qui en partent).
+    Si ce script tourne sur la machine qui ENVOIE le trafic iperf3, le
+    programme XDP attaché ici ne verra donc jamais les paquets de données
+    en volume, seulement les ACK retournés par SERVER_IP -- ce qui
+    expliquerait un rate limiter qui ne droppe (quasiment) rien et un débit
+    inchangé, symétrique de ce qui a été observé dans master_results.csv
+    (kstat_rl_dropped=0, after_limit_mbps très supérieur à la limite
+    configurée). Ce n'est PAS le cas pour rate_limiter_v1.py/main_v1.py
+    côté netfilter/tc : tc applique par défaut sa qdisc racine en EGRESS,
+    donc le même script, lancé sur la même machine (celle qui envoie les
+    données), limite bien le trafic qu'il émet lui-même.
+    """
+    diag = {"note": "iperf3 -c est toujours lancé DEPUIS cette machine vers SERVER_IP : "
+                     "le trafic de données mesuré est donc sortant (egress) sur cette interface, "
+                     "pas entrant -- XDP natif ne voit que l'ingress. Si les compteurs kstat_rl_* "
+                     "n'augmentent presque pas pendant les phases before/after ci-dessous, c'est "
+                     "la cause la plus probable (voir docstring de cette fonction). "
+                     "BUGFIX (2026-08-08) : les mesures de débit volumineuses (rate_limiter, sondes "
+                     "TCP/UDP firewall/dpi) utilisent maintenant `iperf3 -R` (voir _run_iperf_client / "
+                     "_run_pps_probe) pour que les données arrivent en ingress au lieu de partir en "
+                     "egress -- ce diagnostic reste utile pour confirmer que ça fonctionne."}
+    local_ip = _get_local_ip(iface)
+    diag["local_ip_on_interface"] = local_ip
+    try:
+        res = _run(["ip", "route", "get", server_ip])
+        diag["route_to_server"] = (res.stdout or res.stderr).strip()[:300]
+    except (subprocess.TimeoutExpired, OSError):
+        diag["route_to_server"] = None
+    return diag
+
+
+def _kernel_stats_snapshot_diag(loader: "XdpProgram", module_label: str, tag: str) -> dict:
+    """Encapsule _read_kernel_stats() (déjà existant, non modifié) pour
+    horodater une lecture des compteurs noyau à un instant précis d'une
+    répétition (ex: juste après le passage 'before', juste après 'after',
+    juste après la sonde pps) au lieu d'une unique lecture globale en fin
+    de cycle. Comme les maps sont de simples compteurs cumulatifs (jamais
+    remis à zéro pendant le cycle), comparer deux snapshots successifs
+    donne directement le nombre de paquets vus par le hook XDP PENDANT
+    cette phase précise -- ce qui permet de voir si le hook progresse ou
+    reste figé pendant la mesure 'after' (limite active)."""
+    snap = _read_kernel_stats(loader, module_label)
+    snap["_tag"] = tag
+    snap["_timestamp"] = datetime.datetime.now().isoformat()
+    return snap
+
+
 def configure_rate_limiter_maps(loader: XdpProgram, profile="simple"):
     if not loader.has_map("rl_config"):
         return
@@ -639,21 +795,25 @@ def _run_pps_flood(server_ip, port, duration=3):
     pps = round(packets / duration, 2) if duration > 0 else 0.0
     return {"pps": pps, "packets": packets, "raw": raw_output}
 
-def _run_pps_probe(server_ip, port, duration=3, packet_len=64):
-    """Identique à _run_pps_probe dans main_v1.py / rate_limiter_v1.py :
-    petit paquet UDP en rafale pour mesurer les paquets/seconde effectifs
+def _run_pps_probe(server_ip, port, duration=3, packet_len=64, reverse=True):
+    """Petit paquet UDP en rafale pour mesurer les paquets/seconde effectifs
     -- c'est là qu'un écart netfilter/tc vs XDP/eBPF a le plus de chances
     d'apparaître. Distinct de _run_pps_flood ci-dessus (hping3, SYN flood
     sur un port bloqué) : cette sonde utilise iperf3 -u sur le port
     surveillé par le rate limiter, mesurée pendant que la limite est
-    encore active (voir l'appel dans execute_traffic_plan)."""
+    encore active (voir l'appel dans execute_traffic_plan).
+
+    BUGFIX (2026-08-08, direction du trafic) : `reverse=True` par défaut,
+    comme _run_iperf_client() -- voir sa docstring pour le rationale
+    complet (le hook XDP est ingress-only ; `-R` fait pousser les
+    paquets UDP par SERVER_IP vers ce DUT au lieu de l'inverse)."""
     if not shutil.which("iperf3"):
         return {"packets": None, "pps": None, "error": "iperf3_not_available"}
     try:
-        proc = subprocess.run(
-            ["iperf3", "-c", server_ip, "-p", str(port), "-u", "-b", "0", "-l", str(packet_len), "-t", str(duration), "-J"],
-            capture_output=True, text=True, timeout=duration + 15,
-        )
+        cmd = ["iperf3", "-c", server_ip, "-p", str(port), "-u", "-b", "0", "-l", str(packet_len), "-t", str(duration), "-J"]
+        if reverse:
+            cmd.append("-R")
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=duration + 15)
         data = json.loads(proc.stdout)
         summary = data.get("end", {}).get("sum") or {}
         packets = summary.get("packets")
@@ -713,7 +873,15 @@ def _run_curl(payload: str = None) -> bool:
     ('?probe=<payload>'). Les deux stacks sont censées rejouer EXACTEMENT
     le même trafic (voir README : "même plan de trafic") pour rester
     comparables -- ce n'était pas le cas ici. Alignement sur le même format
-    de requête que côté user_space."""
+    de requête que côté user_space.
+
+    ATTENTION (direction du trafic) : cette requête part de CE DUT vers
+    SERVER_IP -- egress, invisible pour un hook XDP natif attaché sur ce
+    même DUT (contrairement à un flux TCP/UDP volumineux, il n'existe pas
+    d'équivalent "-R" pour une requête HTTP : la charge utile est dans la
+    requête elle-même, envoyée par celui qui l'initie). Utilisée seulement
+    en repli si SSH_USER n'est pas configuré -- voir _run_curl_via_peer()
+    pour la version qui traverse réellement le hook XDP en ingress."""
     url = f"http://{SERVER_IP}:{HTTP_PORT}/"
     if payload:
         url += f"?probe={payload}"
@@ -724,13 +892,107 @@ def _run_curl(payload: str = None) -> bool:
     except (subprocess.TimeoutExpired, OSError, ValueError):
         return False
 
-def _run_iperf_client(duration=4) -> dict:
+
+_local_http_server_proc = None
+LOCAL_IP = None  # résolu paresseusement par _ensure_local_http_server()
+
+
+def _ensure_local_http_server(port: int):
+    """Démarre un serveur HTTP local (python3 -m http.server) sur ce DUT.
+    Nécessaire UNIQUEMENT pour _run_curl_via_peer() : le serveur HTTP
+    "historique" utilisé par les autres sondes (firewall port_80_allowed,
+    test de connectivité en tête de script, etc.) continue de tourner sur
+    SERVER_IP comme avant -- inchangé. Idempotent : ne relance rien si un
+    service écoute déjà en local sur ce port (démarré manuellement par
+    exemple)."""
+    global _local_http_server_proc, LOCAL_IP
+    LOCAL_IP = _get_local_ip(INTERFACE)
+    if _local_http_server_proc is not None and _local_http_server_proc.poll() is None:
+        return  # déjà démarré par ce script
+    try:
+        r = subprocess.run(["nc", "-z", "-w", "1", "127.0.0.1", str(port)], capture_output=True, timeout=5)
+        if r.returncode == 0:
+            print(f"[*] Un service écoute déjà localement sur le port {port} -- on ne relance rien.")
+            return
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    try:
+        _local_http_server_proc = subprocess.Popen(
+            ["python3", "-m", "http.server", str(port)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        time.sleep(1)
+        print(f"[*] Serveur HTTP local démarré sur le port {port} (IP {LOCAL_IP}) "
+              f"pour le test DPI déclenché depuis {SSH_HOST}.")
+    except OSError as e:
+        print(f"[!] Impossible de démarrer le serveur HTTP local ({e}) -- _run_curl_via_peer échouera.")
+
+
+def _stop_local_http_server():
+    global _local_http_server_proc
+    if _local_http_server_proc is not None and _local_http_server_proc.poll() is None:
+        _local_http_server_proc.terminate()
+        try:
+            _local_http_server_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            _local_http_server_proc.kill()
+    _local_http_server_proc = None
+
+
+atexit.register(_stop_local_http_server)
+
+
+def _run_curl_via_peer(payload: str = None) -> bool:
+    """Comme _run_curl(), même format de requête (?probe=<payload> dans
+    la query string), MAIS déclenchée DEPUIS SSH_HOST (par défaut
+    SERVER_IP) VERS l'IP locale de ce DUT sur INTERFACE, via SSH -- pour
+    que la charge utile malveillante traverse le hook XDP en INGRESS
+    (voir _run_curl pour le rationale complet du problème que ça
+    résout). Nécessite : (1) SSH_USER renseigné et un accès SSH sans mot
+    de passe DUT -> SSH_HOST déjà en place, (2) _ensure_local_http_server()
+    déjà appelée. Se réplie sur un échec propre (False) si l'un des deux
+    manque -- le code appelant (execute_traffic_plan) retombe alors sur
+    _run_curl en secours et prévient une seule fois dans les logs."""
+    if not SSH_USER or not LOCAL_IP:
+        return False
+    url = f"http://{LOCAL_IP}:{HTTP_PORT}/"
+    if payload:
+        url += f"?probe={payload}"
+    remote_cmd = f"curl -s -o /dev/null -w '%{{http_code}}' -m 3 {shlex.quote(url)}"
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new",
+           f"{SSH_USER}@{SSH_HOST}", remote_cmd]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        return res.stdout.strip() == "200"
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return False
+
+def _run_iperf_client(duration=4, reverse=True) -> dict:
     """Runs one iperf3 client and returns mbps plus retransmits/lost_packets
     -- iperf3's JSON already has these (see _parse_iperf_json), we just
     weren't keeping them before. retransmits/lost_packets matter for
     telling a rate limiter's shaping behavior apart from a firewall's
-    (e.g. drops vs TCP backoff), which a bare mbps number hides."""
+    (e.g. drops vs TCP backoff), which a bare mbps number hides.
+
+    BUGFIX (2026-08-08, direction du trafic) : `reverse=True` par défaut
+    -- ajoute `-R` à iperf3, qui inverse qui émet les données (le serveur
+    iperf3 déjà lancé sur SERVER_IP pousse les données VERS ce DUT, au
+    lieu que ce DUT les envoie). Sans ça, les données massives partaient
+    en EGRESS depuis ce DUT -- invisibles pour un hook XDP natif, qui
+    n'inspecte que l'INGRESS. Résultat observé avant ce correctif :
+    kstat_rl_dropped=0 et after_limit_mbps quasi identique à
+    before_limit_mbps, quelle que soit la limite configurée (voir
+    diagnostics.kernel_stats_timeline). Avec `-R`, le volume mesuré par
+    iperf3 correspond maintenant à ce que le hook XDP voit réellement et
+    peut effectivement limiter/compter. Le côté netfilter/tc n'a PAS
+    besoin du même changement : `tc` applique sa qdisc racine en EGRESS
+    par défaut, donc rate_limiter_v1.py limite déjà correctement les
+    données que ce même hôte envoie -- c'est le point d'application
+    naturel de chaque mécanisme (XDP=ingress, tc=egress) qui diffère, pas
+    un oubli de portage."""
     cmd = ["iperf3", "-c", SERVER_IP, "-p", str(IPERF_PORT), "-t", str(duration), "-J"]
+    if reverse:
+        cmd.append("-R")
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=duration + 15)
         data = json.loads(res.stdout)
@@ -764,7 +1026,7 @@ def _dpi_test_params(profile):
         return {"benign_count": 2, "malicious_count": 4}
     return {"benign_count": 2, "malicious_count": 1}
 
-def execute_traffic_plan(profile, module_name, loader=None, repeat_index=0, total_repeats=1):
+def execute_traffic_plan(profile, module_name, loader=None, repeat_index=0, total_repeats=1, diagnostics=None):
     print(f"[➔] Lancement du plan de trafic [{profile}] pour le module [{module_name}]")
     metrics = {}
 
@@ -825,6 +1087,30 @@ def execute_traffic_plan(profile, module_name, loader=None, repeat_index=0, tota
     if module_name in ["dpi", "sequential", "combined"]:
         params = _dpi_test_params(profile)
         dpi_signatures = ["malicious_payload_test", "sqlmap", "union select"]
+
+        # BUGFIX (2026-08-08, direction du trafic) : si SSH_USER est
+        # configuré, on démarre un serveur HTTP local sur CE DUT (une
+        # seule fois, à la 1ère répétition) et on déclenche les requêtes
+        # DEPUIS SSH_HOST vers ce DUT (_run_curl_via_peer), pour que la
+        # charge utile traverse le hook XDP en ingress -- voir docstring
+        # de _run_curl_via_peer. Sans SSH_USER, on retombe sur l'ancien
+        # comportement (_run_curl, requête locale -> SERVER_IP, egress,
+        # invisible pour le hook) et on prévient une seule fois.
+        if SSH_USER:
+            if repeat_index == 0:
+                _ensure_local_http_server(HTTP_PORT)
+            curl_fn = _run_curl_via_peer if LOCAL_IP else _run_curl
+            if not LOCAL_IP and repeat_index == 0:
+                print("[!] SSH_USER configuré mais impossible de déterminer l'IP locale sur "
+                      f"{INTERFACE} -- repli sur _run_curl (egress, invisible pour XDP).")
+        else:
+            curl_fn = _run_curl
+            if repeat_index == 0:
+                print("[!] SSH_USER non configuré : le test DPI utilise _run_curl (requête locale -> "
+                      "SERVER_IP, egress) -- la charge utile ne traversera PAS le hook XDP en ingress. "
+                      "Voir SSH_USER/SSH_HOST pour activer _run_curl_via_peer et obtenir une mesure "
+                      "comparable au firewall/rate_limiter.")
+
         try:
             # BUGFIX (cohérence) : le trafic bénin ne doit porter aucune
             # charge utile, exactement comme _benign_request() dans
@@ -836,9 +1122,10 @@ def execute_traffic_plan(profile, module_name, loader=None, repeat_index=0, tota
             # Comme dpi_v1.py : malicious_count répétitions de CHACUNE des 3
             # signatures, pas malicious_count requêtes au total.
             malicious_args = [(sig,) for _ in range(params["malicious_count"]) for sig in dpi_signatures]
-            all_results = _run_concurrent(_run_curl, benign_args + malicious_args, CONCURRENT_USERS)
+            all_results = _run_concurrent(curl_fn, benign_args + malicious_args, CONCURRENT_USERS)
             metrics["http_success_rate"] = sum(1 for r in all_results if r) / len(all_results) if all_results else 0.0
             metrics["http_requests_total"] = len(all_results)
+            metrics["http_via_ssh_peer"] = (curl_fn is _run_curl_via_peer)
         except Exception as e:
             print(f"[!] Sonde HTTP/DPI échouée ({e}).")
             metrics["http_success_rate"] = 0.0
@@ -857,6 +1144,10 @@ def execute_traffic_plan(profile, module_name, loader=None, repeat_index=0, tota
             packets = dpi_pps_probe.get("packets")
             lost = dpi_pps_probe.get("lost_packets")
             metrics["packet_loss_pct"] = (lost / (packets + lost) * 100) if packets and lost is not None and (packets + lost) else None
+
+        if diagnostics is not None and loader is not None:
+            diagnostics["kernel_stats_timeline"].append(
+                _kernel_stats_snapshot_diag(loader, "dpi", f"repeat{repeat_index}_after_dpi_block"))
 
     if module_name in ["rate_limiter", "sequential", "combined"]:
         rl_settings = _rate_limiter_profile_settings(profile)
@@ -880,6 +1171,9 @@ def execute_traffic_plan(profile, module_name, loader=None, repeat_index=0, tota
         metrics["before_limit_retransmits"] = before_result["retransmits"]
         metrics["before_limit_lost_packets"] = before_result["lost_packets"]
         print(f"[Mesure] Débit sans limite : {before_mbps:.2f} Mbps")
+        if diagnostics is not None and loader is not None:
+            diagnostics["kernel_stats_timeline"].append(
+                _kernel_stats_snapshot_diag(loader, "rate_limiter", f"repeat{repeat_index}_after_before_pass"))
 
         if loader is not None and loader.has_map("rl_config"):
             # "Après limite" : on réapplique la vraie configuration du profil
@@ -899,6 +1193,9 @@ def execute_traffic_plan(profile, module_name, loader=None, repeat_index=0, tota
         metrics["throughput_mbps"] = after_mbps  # conservé pour compat. des lecteurs existants
         metrics["reduction_mbps"] = before_mbps - after_mbps
         print(f"[Mesure] Débit avec limite {rl_settings['rate_bps'] * 8 / 1_000_000:.0f} Mbit/s : {after_mbps:.2f} Mbps")
+        if diagnostics is not None and loader is not None:
+            diagnostics["kernel_stats_timeline"].append(
+                _kernel_stats_snapshot_diag(loader, "rate_limiter", f"repeat{repeat_index}_after_after_pass"))
 
         # Sondage pps (UDP, petits paquets), mesuré pendant que la limite
         # est encore active -- même emplacement/rationale que
@@ -916,6 +1213,9 @@ def execute_traffic_plan(profile, module_name, loader=None, repeat_index=0, tota
             total_sent = packets + lost
             packet_loss_pct = (lost / total_sent * 100) if total_sent else None
         metrics["packet_loss_pct"] = packet_loss_pct
+        if diagnostics is not None and loader is not None:
+            diagnostics["kernel_stats_timeline"].append(
+                _kernel_stats_snapshot_diag(loader, "rate_limiter", f"repeat{repeat_index}_after_pps_probe"))
 
     time.sleep(1)
     return metrics
@@ -1022,6 +1322,18 @@ def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, prof
         print("    face à netfilter/tc peut ne pas se matérialiser dans ce mode. C'est enregistré dans le")
         print("    CSV (colonne 'attach_mode') : à prendre en compte dans l'interprétation des résultats.")
 
+    # Diagnostics (une seule fois par cycle) : confirment où/comment le hook
+    # XDP est réellement attaché, et rappellent le sens du trafic mesuré.
+    # Stockés dans extra_metrics_json -> "diagnostics", pas affichés dans
+    # les colonnes CSV standardisées (ce ne sont pas des métriques de
+    # benchmark, mais des éléments de mise au point).
+    diagnostics = {
+        "bpftool_net_show": _bpftool_net_show(INTERFACE),
+        "ethtool_gro": _ethtool_gro_status(INTERFACE),
+        "traffic_direction": _local_traffic_direction_diagnostic(SERVER_IP, INTERFACE),
+        "kernel_stats_timeline": [],
+    }
+
     extra_metrics = {}
     status = "ok"
     try:
@@ -1048,7 +1360,7 @@ def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, prof
         for i in range(REPEATS):
             print(f"\n--- Répétition {i+1}/{REPEATS} ({module_label}, profil {profile}) ---")
             try:
-                traffic_runs.append(execute_traffic_plan(profile, module_label, loader=loader, repeat_index=i, total_repeats=REPEATS))
+                traffic_runs.append(execute_traffic_plan(profile, module_label, loader=loader, repeat_index=i, total_repeats=REPEATS, diagnostics=diagnostics))
             except Exception as e:
                 # Une répétition qui échoue ne doit pas priver les autres de
                 # leur mesure : on la saute et on continue, comme pour les
@@ -1061,6 +1373,19 @@ def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, prof
             status = f"partial (traffic: {len(traffic_runs)}/{REPEATS} répétitions)"
         extra_metrics = _aggregate_repeats(traffic_runs)
         extra_metrics.update(_read_kernel_stats(loader, module_label))
+
+        # Résumé lisible de la progression des compteurs noyau au fil des
+        # phases before/after/pps -- si les valeurs ne bougent (quasiment)
+        # pas entre deux lignes consécutives pendant une phase où du trafic
+        # est censé circuler, c'est le signe que le hook XDP ne voit pas ce
+        # trafic (voir _local_traffic_direction_diagnostic ci-dessus).
+        timeline = diagnostics.get("kernel_stats_timeline", [])
+        if timeline:
+            print("[*] --- Progression des compteurs noyau (diagnostic) ---")
+            for snap in timeline:
+                compact = {k: v for k, v in snap.items() if not k.startswith("_") and not isinstance(v, dict)}
+                print(f"    {snap.get('_tag')}: {compact}")
+            print("[*] -----------------------------------------------------")
 
     except Exception as e:
         # Filet de sécurité final : ne devrait plus rien remonter jusqu'ici
@@ -1103,9 +1428,13 @@ def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, prof
         "ram": ram_deltas,
         "test_duration_s": test_duration_s,
         "metrics": extra_metrics,
+        "diagnostics": diagnostics,
     }
 
     try:
+        # BUGFIX : mkdir défensif -- voir _append_master_row pour le
+        # rationale (dossier results/ qui peut disparaître en cours de run).
+        RESULTS_DIR.mkdir(parents=True, exist_ok=True)
         json_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
         print(f"[main_xdp] Résultats sauvegardés dans {json_path}")
     except OSError as e:
@@ -1138,6 +1467,7 @@ def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, prof
         "extra_metrics_json": json.dumps(extra_metrics),
     }
     try:
+        RESULTS_DIR.mkdir(parents=True, exist_ok=True)
         with csv_path.open("w", newline="", encoding="utf-8") as fh:
             writer = csv.DictWriter(fh, fieldnames=list(csv_row.keys()))
             writer.writeheader()
@@ -1147,7 +1477,7 @@ def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, prof
         print(f"[!] Échec de l'écriture du CSV ({e}). Ligne concernée :")
         print(f"    {json.dumps(csv_row)}")
 
-    _append_master_row({
+    master_row_ok = _append_master_row({
         "run_id": RUN_ID,
         "timestamp": datetime.datetime.now().isoformat(),
         "script": "main_xdp",
@@ -1170,7 +1500,13 @@ def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, prof
         "test_duration_s": test_duration_s,
         "extra_metrics_json": json.dumps(extra_metrics, ensure_ascii=False),
     })
-    print(f"[main_xdp] Ligne ajoutée au master CSV : {MASTER_CSV}")
+    # BUGFIX : ce message de succès s'affichait inconditionnellement, même
+    # quand _append_master_row() avait déjà imprimé un échec juste au-dessus
+    # (le retour de la fonction était ignoré) -- source de confusion directe
+    # dans le journal transmis par l'utilisateur ("ATTENTION : échec..."
+    # immédiatement suivi de "Ligne ajoutée..." pour la même écriture).
+    if master_row_ok:
+        print(f"[main_xdp] Ligne ajoutée au master CSV : {MASTER_CSV}")
 
     return results
 
@@ -1231,6 +1567,7 @@ def _write_sequential_summary(collected_results, profile):
     run_benchmark_cycle."""
     summary_json = RESULTS_DIR / f"summary_{profile}_{RUN_ID}.json"
     summary_csv = RESULTS_DIR / f"summary_{profile}_{RUN_ID}.csv"
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)  # BUGFIX : voir _append_master_row
 
     try:
         summary_json.write_text(json.dumps(collected_results, indent=2), encoding="utf-8")
