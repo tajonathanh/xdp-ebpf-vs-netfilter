@@ -419,7 +419,11 @@ def _fetch_iptables_hit_counts() -> dict:
     detections_by_signature = {name: 0 for name in DPI_SIGNATURES}
     res = subprocess.run(["sudo", "iptables-save", "-c"], capture_output=True, text=True)
     for line in res.stdout.splitlines():
-        if "-A INPUT" not in line:
+        # BUGFIX (2026-08-12): the DPI/HTTP DROP rules that actually fire
+        # now live on OUTPUT too (see run_combined_mode()) -- INPUT-only
+        # counting always undercounted (usually to 0) since the outbound
+        # request carrying the payload is what OUTPUT blocks.
+        if "-A INPUT" not in line and "-A OUTPUT" not in line:
             continue
         counter_match = re.match(r"\[(\d+):(\d+)\]", line.strip())
         if not counter_match:
@@ -647,6 +651,15 @@ def run_combined_mode():
         # rate_limiter_v1.py -- donc pas de tc ici.
         _run(["sudo", "iptables", "-P", "INPUT", "DROP"])
         _run(["sudo", "iptables", "-A", "INPUT", "-i", "lo", "-j", "ACCEPT"])
+        # BUGFIX (2026-08-12): même correctif que firewall_v1.py::setup() --
+        # le profil "malicious" doit bloquer l'ICMP (comme côté eBPF/XDP),
+        # mais la règle générique ESTABLISHED,RELATED ci-dessous couvre
+        # aussi l'ICMP : l'echo-reply à un ping sortant de cette machine est
+        # vu par conntrack comme RELATED et serait accepté avant même
+        # d'atteindre une règle ICMP spécifique. Ce DROP doit donc précéder
+        # la règle ESTABLISHED,RELATED pour avoir un effet réel.
+        if TRAFFIC_PROFILE == "malicious":
+            _run(["sudo", "iptables", "-A", "INPUT", "-p", "icmp", "-j", "DROP"])
         _run(["sudo", "iptables", "-A", "INPUT", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", "22", "-j", "ACCEPT"])
         _run(["sudo", "ufw", "allow", "22/tcp"])
@@ -654,6 +667,12 @@ def run_combined_mode():
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "udp", "--dport", "53", "-j", "ACCEPT"])
         _run(["sudo", "ufw", "allow", "53/udp"])
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT), "-j", "LOG", "--log-prefix", "HTTP_PACKET: "])
+        # BUGFIX (2026-08-12): même correctif que dpi_v1.py::setup() -- les
+        # requêtes curl malveillantes envoyées PAR cette machine vers
+        # SERVER_IP partent en OUTPUT, jamais en INPUT ; seule la réponse
+        # HTTP (sans le payload) traverse INPUT. Les règles DPI n'avaient
+        # donc jamais matché en pratique. On les reproduit sur OUTPUT.
+        _run(["sudo", "iptables", "-A", "OUTPUT", "-p", "tcp", "--sport", str(HTTP_PORT), "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
         # NOTE: DPI signature/DROP rules must be inserted BEFORE the generic
         # HTTP ACCEPT rule (iptables stops at the first match). Same attack
         # signatures as dpi_v1.py.
@@ -664,7 +683,14 @@ def run_combined_mode():
             _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT),
                   "-m", "string", "--string", sig, "--algo", "bm", "--to", "256",
                   "-j", "DROP"])
+            _run(["sudo", "iptables", "-A", "OUTPUT", "-p", "tcp", "--dport", str(HTTP_PORT),
+                  "-m", "string", "--string", sig, "--algo", "bm", "--to", "256",
+                  "-j", "LOG", "--log-prefix", "DPI_HTTP_SIG: "])
+            _run(["sudo", "iptables", "-A", "OUTPUT", "-p", "tcp", "--dport", str(HTTP_PORT),
+                  "-m", "string", "--string", sig, "--algo", "bm", "--to", "256",
+                  "-j", "DROP"])
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT), "-j", "ACCEPT"])
+        _run(["sudo", "iptables", "-A", "OUTPUT", "-p", "tcp", "--dport", str(HTTP_PORT), "-j", "ACCEPT"])
         _run(["sudo", "ufw", "allow", f"{HTTP_PORT}/tcp"])
         time.sleep(2)
 

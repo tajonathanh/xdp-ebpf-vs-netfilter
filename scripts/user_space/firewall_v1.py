@@ -402,6 +402,17 @@ def setup():
     _run(["sudo", "iptables", "-F", "INPUT"])
     _run(["sudo", "iptables", "-P", "INPUT", "DROP"])
     _run(["sudo", "iptables", "-A", "INPUT", "-i", "lo", "-j", "ACCEPT"])
+    # BUGFIX (2026-08-12): allow_icmp=False had no real effect. The generic
+    # ESTABLISHED,RELATED ACCEPT rule just below is unconditional and also
+    # covers ICMP: when this host runs `ping SERVER_IP`, the echo-request
+    # leaves via OUTPUT (never filtered here) and the echo-*reply* coming
+    # back is seen by conntrack as RELATED to that request, so it always
+    # got accepted regardless of allow_icmp. This DROP must come first (a
+    # single-packet-match away from the top) so ICMP never reaches that
+    # generic RELATED rule at all when the profile says ICMP should be
+    # blocked.
+    if not profile_settings["allow_icmp"]:
+        _run(["sudo", "iptables", "-A", "INPUT", "-p", "icmp", "-j", "DROP"])
     _run(["sudo", "iptables", "-A", "INPUT", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
     _run(["sudo", "iptables", "-A", "INPUT", "-m", "conntrack", "--ctstate", "INVALID", "-j", "DROP"])
     _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", "22", "-j", "ACCEPT"])
