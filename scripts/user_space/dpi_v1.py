@@ -2,6 +2,7 @@ import csv
 import json
 import os
 import re
+import shlex
 import subprocess
 import shutil
 import sys
@@ -11,6 +12,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
 
 # See firewall_v1.py for the rationale: keep this in sync across all
 # modules so a future XDP/eBPF stack can report "stack": "xdp_ebpf" using
@@ -65,6 +67,21 @@ IPERF_PORT = int(os.environ.get("IPERF_PORT", "5201"))
 # HTTPS bypass demo" for a minimal setup). If unreachable, the demo is
 # skipped automatically rather than failing the whole test run.
 HTTPS_PORT = int(os.environ.get("HTTPS_PORT", "8443"))
+# SSH_USER : si renseigné, active le déclenchement à distance du test DPI
+# (voir _run_curl_latency_via_peer) -- les requêtes HTTP malveillantes sont
+# alors émises DEPUIS SSH_HOST (par défaut SERVER_IP) VERS ce DUT, au lieu
+# de l'inverse. AVANT ce correctif, dpi_v1.py envoyait toujours ses
+# requêtes localement vers SERVER_IP (egress depuis ce DUT), alors que
+# main_xdp.py (stack XDP/eBPF) utilise déjà systématiquement ce mode pair
+# dès que SSH_USER est configuré, car un hook XDP natif ne peut inspecter
+# que de l'ingress -- voir le commentaire de _run_curl() dans
+# main_xdp.py pour le rationale complet. Sans ce correctif, les deux
+# stacks testaient deux scénarios de sécurité différents (filtrage
+# sortant type DLP côté netfilter/tc, filtrage entrant type WAF côté
+# XDP/eBPF) et n'étaient pas comparables. Laisser SSH_USER vide conserve
+# l'ancien comportement (requête locale -> SERVER_IP).
+SSH_USER = os.environ.get("SSH_USER", "")
+SSH_HOST = os.environ.get("SSH_HOST", SERVER_IP)
 # Number of simulated simultaneous clients. >1 fires benign/malicious
 # requests concurrently instead of one after another, which is a much
 # closer approximation of real multi-user traffic than a strict sequential
@@ -262,7 +279,7 @@ def _run_https_bypass_demo(server_ip: str, port: int):
     for sig, payload in SIGNATURES.items():
         proc = subprocess.run(
             ["curl", "-sk", "-o", "/dev/null", "-w", "%{http_code}", "-m", "3",
-             f"https://{server_ip}:{port}/?probe={payload}"],
+             f"https://{server_ip}:{port}/?probe={quote(payload)}"],
             capture_output=True, text=True,
         )
         requests_result.append({
@@ -346,8 +363,22 @@ def clean_previous_results():
 
 
 def setup():
+    # BUGFIX (2026-08-12): les regles DPI n'etaient appliquees qu'a
+    # INPUT. Or curl tourne localement sur cette machine et envoie ses
+    # requetes (payload dans l'URL) EN SORTANT vers SERVER_IP -- ce
+    # trafic traverse OUTPUT, jamais INPUT. INPUT ne voit que la
+    # reponse HTTP renvoyee par SERVER_IP, qui ne contient jamais la
+    # signature. Consequence : la regle DROP ne matchait jamais,
+    # iptables_hits restait a 0, et chaque requete malveillante
+    # recevait quand meme un 200 -- alors que la capture tcpdump
+    # (-i any, qui voit les deux sens) rapportait correctement la
+    # signature comme "detectee". On reproduit les memes regles sur
+    # OUTPUT (toujours limitees a --dport HTTP_PORT) pour que le DPI
+    # bloque reellement ce qu'il est cense bloquer.
     _run(["sudo", "iptables", "-F", "INPUT"])
+    _run(["sudo", "iptables", "-F", "OUTPUT"])
     _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT), "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
+    _run(["sudo", "iptables", "-A", "OUTPUT", "-p", "tcp", "--sport", str(HTTP_PORT), "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
     for sig, payload in SIGNATURES.items():
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT),
               "-m", "string", "--string", payload, "--algo", "bm", "--to", "256",
@@ -355,8 +386,15 @@ def setup():
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT),
               "-m", "string", "--string", payload, "--algo", "bm", "--to", "256",
               "-j", "DROP"])
+        _run(["sudo", "iptables", "-A", "OUTPUT", "-p", "tcp", "--dport", str(HTTP_PORT),
+              "-m", "string", "--string", payload, "--algo", "bm", "--to", "256",
+              "-j", "LOG", "--log-prefix", f"[DPI:{sig[:8]}] ", "--log-level", "4"])
+        _run(["sudo", "iptables", "-A", "OUTPUT", "-p", "tcp", "--dport", str(HTTP_PORT),
+              "-m", "string", "--string", payload, "--algo", "bm", "--to", "256",
+              "-j", "DROP"])
     _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT), "-j", "ACCEPT"])
-    print(f"[dpi_v1] Règles DPI réalistes appliquées pour : {list(SIGNATURES.keys())}")
+    _run(["sudo", "iptables", "-A", "OUTPUT", "-p", "tcp", "--dport", str(HTTP_PORT), "-j", "ACCEPT"])
+    print(f"[dpi_v1] Regles DPI appliquees (INPUT + OUTPUT) pour : {list(SIGNATURES.keys())}")
 
 
 def _start_capture_to(file_path: str):
@@ -379,6 +417,122 @@ def _stop_capture():
     if _fh:
         _fh.close()
         _fh = None
+
+
+def _get_local_ip(iface: str):
+    """Adresse IPv4 locale sur `iface`. Portée depuis main_xdp.py --
+    utilisée par _run_curl_latency_via_peer() pour indiquer à SSH_HOST
+    quelle IP cibler quand on lui demande d'envoyer le trafic DPI vers
+    CE DUT."""
+    try:
+        res = subprocess.run(["ip", "-j", "addr", "show", "dev", iface],
+                              capture_output=True, text=True, timeout=10)
+        if res.returncode == 0:
+            addr_info = json.loads(res.stdout)
+            for entry in addr_info:
+                for a in entry.get("addr_info", []):
+                    if a.get("family") == "inet":
+                        return a.get("local")
+    except (subprocess.TimeoutExpired, OSError, json.JSONDecodeError, IndexError):
+        pass
+    return None
+
+
+_local_http_server_proc = None
+LOCAL_IP = None  # résolu paresseusement par _ensure_local_http_server()
+_USE_SSH_PEER = False  # résolu une fois en tête de test()
+
+
+def _ensure_local_http_server(port: int):
+    """Démarre un serveur HTTP local (python3 -m http.server) sur ce DUT.
+    Nécessaire UNIQUEMENT pour _run_curl_latency_via_peer() : les autres
+    requêtes (mode local historique, repli si SSH_USER n'est pas
+    configuré) continuent de cibler le serveur HTTP tournant sur
+    SERVER_IP, inchangé. Idempotent : ne relance rien si un service
+    écoute déjà en local sur ce port. Portée depuis main_xdp.py."""
+    global _local_http_server_proc, LOCAL_IP
+    LOCAL_IP = _get_local_ip(INTERFACE)
+    if _local_http_server_proc is not None and _local_http_server_proc.poll() is None:
+        return
+    try:
+        r = subprocess.run(["nc", "-z", "-w", "1", "127.0.0.1", str(port)], capture_output=True, timeout=5)
+        if r.returncode == 0:
+            print(f"[*] Un service écoute déjà localement sur le port {port} -- on ne relance rien.")
+            return
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    try:
+        _local_http_server_proc = subprocess.Popen(
+            ["python3", "-m", "http.server", str(port)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        time.sleep(1)
+        print(f"[*] Serveur HTTP local démarré sur le port {port} (IP {LOCAL_IP}) "
+              f"pour le test DPI déclenché depuis {SSH_HOST}.")
+    except OSError as e:
+        print(f"[!] Impossible de démarrer le serveur HTTP local ({e}) -- "
+              f"_run_curl_latency_via_peer échouera.")
+
+
+def _stop_local_http_server():
+    global _local_http_server_proc
+    if _local_http_server_proc is not None and _local_http_server_proc.poll() is None:
+        _local_http_server_proc.terminate()
+        try:
+            _local_http_server_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            _local_http_server_proc.kill()
+    _local_http_server_proc = None
+
+
+atexit.register(_stop_local_http_server)
+
+
+def _run_curl_latency_via_peer(path_and_query: str, sig: str = None):
+    """Équivalent de _run_curl_latency(), même format de retour (dict
+    time_total_s/http_code/returncode/stderr), MAIS déclenché DEPUIS
+    SSH_HOST (par défaut SERVER_IP) VERS l'IP locale de ce DUT sur
+    INTERFACE, via SSH -- pour que la charge utile malveillante arrive en
+    ingress sur ce DUT, symétrique de _run_curl_via_peer() dans
+    main_xdp.py. Nécessite SSH_USER renseigné, un accès SSH sans mot de
+    passe DUT -> SSH_HOST déjà en place, et _ensure_local_http_server()
+    déjà appelée (voir test())."""
+    if not SSH_USER or not LOCAL_IP:
+        return {"time_total_s": None, "http_code": None, "returncode": 1,
+                "stderr": "ssh_peer_unavailable (SSH_USER ou LOCAL_IP manquant)"}
+    url = f"http://{LOCAL_IP}:{HTTP_PORT}{path_and_query}"
+    remote_cmd = (f"curl -s -o /dev/null -w '%{{time_total}} %{{http_code}}' -m 3 "
+                  f"{('-A ' + shlex.quote(sig) + ' ') if sig else ''}{shlex.quote(url)}")
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new",
+           f"{SSH_USER}@{SSH_HOST}", remote_cmd]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return {"time_total_s": None, "http_code": None, "returncode": 1, "stderr": str(e)}
+    if proc.returncode != 0:
+        return {
+            "time_total_s": None,
+            "http_code": None,
+            "returncode": proc.returncode,
+            "stderr": proc.stderr.strip(),
+        }
+    fields = proc.stdout.strip().split()
+    return {
+        "time_total_s": float(fields[0]) if len(fields) > 0 else None,
+        "http_code": int(fields[1]) if len(fields) > 1 else None,
+        "returncode": proc.returncode,
+        "stderr": proc.stderr.strip(),
+    }
+
+
+def _dpi_request(path_and_query: str, sig: str = None):
+    """Point d'entrée unique utilisé par _benign_request/_malicious_request
+    dans test() : bascule vers le mode pair (SSH_HOST -> ce DUT, ingress)
+    si disponible, sinon repli sur le mode local historique (ce DUT ->
+    SERVER_IP, egress) -- voir _USE_SSH_PEER, résolu en tête de test()."""
+    if _USE_SSH_PEER:
+        return _run_curl_latency_via_peer(path_and_query, sig=sig)
+    return _run_curl_latency(f"http://{SERVER_IP}:{HTTP_PORT}{path_and_query}", sig=sig)
 
 
 def _run_curl_latency(url: str, sig: str = None):
@@ -414,7 +568,9 @@ def _fetch_iptables_rule_hits():
         return {sig: None for sig in SIGNATURES}
     hits = {sig: 0 for sig in SIGNATURES}
     for line in res.stdout.splitlines():
-        if "-A INPUT" not in line:
+        # BUGFIX (2026-08-12): les regles DROP qui bloquent reellement
+        # le trafic vivent maintenant aussi sur OUTPUT (voir setup()).
+        if "-A INPUT" not in line and "-A OUTPUT" not in line:
             continue
         counter_match = re.match(r"\[(\d+):(\d+)\]", line.strip())
         if not counter_match:
@@ -427,8 +583,22 @@ def _fetch_iptables_rule_hits():
 
 
 def test():
+    global _USE_SSH_PEER
     test_start = time.monotonic()
     _run_warmup(SERVER_IP, IPERF_PORT, duration=2)
+
+    if SSH_USER:
+        _ensure_local_http_server(HTTP_PORT)
+        _USE_SSH_PEER = LOCAL_IP is not None
+        if not _USE_SSH_PEER:
+            print(f"[!] SSH_USER configuré mais impossible de déterminer l'IP locale sur "
+                  f"{INTERFACE} -- repli sur une requête locale -> SERVER_IP (egress).")
+    else:
+        _USE_SSH_PEER = False
+        print("[!] SSH_USER non configuré : le test DPI utilise une requête locale -> "
+              "SERVER_IP (egress). Voir SSH_USER/SSH_HOST pour déclencher les requêtes "
+              "depuis SSH_HOST vers ce DUT (ingress) et obtenir une mesure comparable "
+              "à main_xdp.py.")
 
     detections_acc = {sig: 0 for sig in SIGNATURES}
     capture_files = []
@@ -462,7 +632,7 @@ def test():
         # explicit, controlled independent variable set per run instead.
         def _benign_request():
             time.sleep(0.2)
-            return _run_curl_latency(f"http://{SERVER_IP}:{HTTP_PORT}/")
+            return _dpi_request("/")
 
         for result in _run_concurrent(_benign_request, [() for _ in range(benign_count)], CONCURRENT_USERS):
             result["type"] = "benign"
@@ -476,7 +646,7 @@ def test():
 
         def _malicious_request(sig, payload):
             time.sleep(0.15)
-            result = _run_curl_latency(f"http://{SERVER_IP}:{HTTP_PORT}/?probe={payload}", sig=sig)
+            result = _dpi_request(f"/?probe={quote(payload)}", sig=sig)
             result["signature_for_print"] = sig
             return result
 
@@ -542,6 +712,7 @@ def test():
         "capture_files": capture_files,
         "http_requests": http_requests,
         "http_success_rate": http_success / http_total if http_total else None,
+        "http_via_ssh_peer": _USE_SSH_PEER,
         "detections": detections,
         "detected_counts": detections_acc,
         "detected_count": sum(1 for detected in detections.values() if detected),
@@ -561,7 +732,12 @@ def test():
 
 
 def cleanup():
+    # BUGFIX (2026-08-12): setup() ecrit desormais aussi sur OUTPUT --
+    # a nettoyer ici aussi, sinon une regle DROP residuelle bloquerait
+    # silencieusement tout futur trafic HTTP sortant contenant une de
+    # ces sous-chaines, bien apres la fin de ce test.
     _run(["sudo", "iptables", "-F", "INPUT"], critical=False)
+    _run(["sudo", "iptables", "-F", "OUTPUT"], critical=False)
     print("[dpi_v1] Nettoyage OK")
 
 

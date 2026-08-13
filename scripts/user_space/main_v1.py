@@ -12,6 +12,7 @@ import time
 import statistics
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from urllib.parse import quote
 
 # See test/firewall_v1.py for the rationale: keep this constant in sync
 # across all test modules so the netfilter/tc stack reports the same
@@ -25,6 +26,18 @@ CONCURRENT_USERS = int(os.environ.get("CONCURRENT_USERS", "1"))
 # Optional TLS endpoint for the HTTPS DPI-bypass demo (see dpi_v1.py and
 # parameters.md). Skipped automatically if unreachable.
 HTTPS_PORT = int(os.environ.get("HTTPS_PORT", "8443"))
+# SSH_USER/SSH_HOST/IFB_DEV : mêmes variables et même rationale que dans
+# rate_limiter_v1.py et dpi_v1.py (déjà corrigés) -- voir ces deux
+# fichiers pour le détail complet. run_combined_mode() ci-dessous a sa
+# PROPRE implémentation du rate limiter et du test DPI (elle n'appelle
+# pas rate_limiter_v1.py / dpi_v1.py), donc les corrections apportées à
+# ces deux modules ne s'appliquaient jamais au mode combiné : c'est ce
+# que ce patch corrige, en dupliquant ici le même mécanisme (ifb pour le
+# rate limiter, SSH peer pour le DPI) plutôt qu'en factorisant
+# l'ensemble (hors périmètre de ce correctif).
+SSH_USER = os.environ.get("SSH_USER", "")
+SSH_HOST = os.environ.get("SSH_HOST", None)  # résolu après get_server_ip()
+IFB_DEV = os.environ.get("IFB_DEV", "ifb0")
 
 
 def get_server_ip():
@@ -57,6 +70,7 @@ INTERFACE = get_interface()
 TRAFFIC_PROFILE = get_profile()
 IPERF_PORT = os.environ.get("IPERF_PORT", "5201")
 HTTP_PORT = os.environ.get("HTTP_PORT", "80")
+SSH_HOST = SSH_HOST or SERVER_IP
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 MODULES = ("firewall_v1", "rate_limiter_v1", "dpi_v1")
@@ -268,17 +282,22 @@ def _cpu_deltas(before: dict, after: dict) -> dict:
     }
 
 
-def _run_pps_probe(server_ip: str, port: int, duration: int = 3, packet_len: int = 64):
+def _run_pps_probe(server_ip: str, port: int, duration: int = 3, packet_len: int = 64, reverse: bool = True):
     """See test/rate_limiter_v1.py's _run_pps_probe for the rationale:
     small-packet UDP burst to surface achieved packets/second, which is
     where a netfilter/tc vs XDP/eBPF gap is expected to actually show up.
+
+    BUGFIX (parité de direction avec XDP) : reverse=True par défaut, comme
+    rate_limiter_v1.py::_run_pps_probe et main_xdp.py::_run_pps_probe --
+    voir le commentaire de _run_iperf_mbps() ci-dessus pour le rationale
+    complet.
     """
     if not shutil.which("iperf3"):
         return {"packets": None, "pps": None, "error": "iperf3_not_available"}
-    proc = subprocess.run(
-        ["iperf3", "-c", server_ip, "-p", str(port), "-u", "-b", "0", "-l", str(packet_len), "-t", str(duration), "-J"],
-        capture_output=True, text=True,
-    )
+    cmd = ["iperf3", "-c", server_ip, "-p", str(port), "-u", "-b", "0", "-l", str(packet_len), "-t", str(duration), "-J"]
+    if reverse:
+        cmd.append("-R")
+    proc = subprocess.run(cmd, capture_output=True, text=True)
     try:
         data = json.loads(proc.stdout)
         summary = data.get("end", {}).get("sum") or {}
@@ -463,6 +482,16 @@ def _reset_network_state():
         ["sudo", "iptables", "-F"],
         ["sudo", "ufw", "--force", "reset"],
         ["sudo", "tc", "qdisc", "del", "dev", INTERFACE, "root"],
+        # BUGFIX (parité avec rate_limiter_v1.py::cleanup()) : run_combined_mode()
+        # shape maintenant l'ingress via ifb0 (voir _setup_ifb()) au lieu d'un
+        # qdisc "root" seul -- il faut donc aussi nettoyer le qdisc "ingress"
+        # de INTERFACE et le device ifb0 lui-même, sinon ils restent en place
+        # d'un run à l'autre (et le lien -R que tc filter attend sur IFB_DEV
+        # continuerait à shaper le trafic mesuré des runs individuels suivants).
+        ["sudo", "tc", "qdisc", "del", "dev", INTERFACE, "ingress"],
+        ["sudo", "tc", "qdisc", "del", "dev", IFB_DEV, "root"],
+        ["sudo", "ip", "link", "set", "dev", IFB_DEV, "down"],
+        ["sudo", "ip", "link", "del", IFB_DEV],
     ]
     for cmd in reset_cmds:
         try:
@@ -601,10 +630,21 @@ def _run_curl_dpi(payload: str = None) -> bool:
         return False
 
 
-def _run_iperf_mbps(duration: int = 4) -> dict:
+def _run_iperf_mbps(duration: int = 4, reverse: bool = True) -> dict:
     """Mirrors main_xdp.py's _run_iperf_client: mbps plus retransmits/
-    lost_packets from iperf3's own JSON (previously discarded)."""
+    lost_packets from iperf3's own JSON (previously discarded).
+
+    BUGFIX (parité de direction avec XDP) : reverse=True par défaut, comme
+    _run_iperf_client() dans main_xdp.py (voir son commentaire du
+    2026-08-08) et comme rate_limiter_v1.py::test(). Sans -R, ce test
+    mesurait de l'EGRESS (ce DUT -> SERVER_IP) alors que le hook XDP est
+    ingress-only et que main_xdp.py teste donc du SERVER_IP -> DUT : les
+    deux stacks ne bridaient pas le même sens de trafic. Voir aussi
+    run_combined_mode() plus bas (setup ifb0/mirred au lieu d'un tc qdisc
+    "root" simple) qui doit rester cohérent avec ce changement de sens."""
     cmd = ["iperf3", "-c", SERVER_IP, "-p", str(IPERF_PORT), "-t", str(duration), "-J"]
+    if reverse:
+        cmd.append("-R")
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=duration + 15)
         data = json.loads(res.stdout)
@@ -637,6 +677,81 @@ def _aggregate_repeats(runs: list) -> dict:
         aggregated[f"{key}_median"] = statistics.median(numeric_values)
         aggregated[f"{key}_stdev"] = statistics.pstdev(numeric_values)
     return aggregated
+
+
+def _setup_ifb():
+    """Voir rate_limiter_v1.py::_setup_ifb pour le rationale complet.
+    Crée/active le device ifb utilisé pour rediriger l'ingress de
+    INTERFACE vers un qdisc classique (htb), nécessaire car un qdisc
+    "root" seul ne s'applique nativement qu'à l'egress."""
+    _run(["sudo", "modprobe", "ifb", "numifbs=1"], critical=False)
+    _run(["sudo", "ip", "link", "add", IFB_DEV, "type", "ifb"], critical=False)
+    _run(["sudo", "ip", "link", "set", "dev", IFB_DEV, "up"])
+
+
+def _teardown_ifb():
+    _run(["sudo", "ip", "link", "set", "dev", IFB_DEV, "down"], critical=False)
+    _run(["sudo", "ip", "link", "del", IFB_DEV], critical=False)
+
+
+def _get_local_ip(iface: str):
+    """Voir main_xdp.py::_get_local_ip / dpi_v1.py::_get_local_ip."""
+    try:
+        res = subprocess.run(["ip", "-j", "addr", "show", "dev", iface],
+                              capture_output=True, text=True, timeout=10)
+        if res.returncode == 0:
+            addr_info = json.loads(res.stdout)
+            for entry in addr_info:
+                for a in entry.get("addr_info", []):
+                    if a.get("family") == "inet":
+                        return a.get("local")
+    except (subprocess.TimeoutExpired, OSError, json.JSONDecodeError, IndexError):
+        pass
+    return None
+
+
+_local_http_server_proc = None
+LOCAL_IP = None
+_USE_SSH_PEER = False
+
+
+def _ensure_local_http_server(port: int):
+    """Voir dpi_v1.py::_ensure_local_http_server pour le rationale complet."""
+    global _local_http_server_proc, LOCAL_IP
+    LOCAL_IP = _get_local_ip(INTERFACE)
+    if _local_http_server_proc is not None and _local_http_server_proc.poll() is None:
+        return
+    try:
+        r = subprocess.run(["nc", "-z", "-w", "1", "127.0.0.1", str(port)], capture_output=True, timeout=5)
+        if r.returncode == 0:
+            print(f"[main_v1] Un service écoute déjà localement sur le port {port} -- on ne relance rien.")
+            return
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    try:
+        _local_http_server_proc = subprocess.Popen(
+            ["python3", "-m", "http.server", str(port)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        time.sleep(1)
+        print(f"[main_v1] Serveur HTTP local démarré sur le port {port} (IP {LOCAL_IP}) "
+              f"pour le DPI du mode combiné déclenché depuis {SSH_HOST}.")
+    except OSError as e:
+        print(f"[main_v1] Impossible de démarrer le serveur HTTP local ({e}) -- le mode pair échouera.")
+
+
+def _stop_local_http_server():
+    global _local_http_server_proc
+    if _local_http_server_proc is not None and _local_http_server_proc.poll() is None:
+        _local_http_server_proc.terminate()
+        try:
+            _local_http_server_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            _local_http_server_proc.kill()
+    _local_http_server_proc = None
+
+
+atexit.register(_stop_local_http_server)
 
 
 def run_combined_mode():
@@ -770,12 +885,37 @@ def run_combined_mode():
             m["before_limit_mbps"] = before_mbps
             m["before_limit_retransmits"] = before_result["retransmits"]
             m["before_limit_lost_packets"] = before_result["lost_packets"]
-            _run(["sudo", "tc", "qdisc", "del", "dev", interface, "root"], critical=False)
-            _run(["sudo", "tc", "qdisc", "add", "dev", interface, "root", "handle", "1:", "htb", "default", "30"])
-            _run(["sudo", "tc", "class", "add", "dev", interface, "parent", "1:", "classid", "1:1", "htb",
+            # BUGFIX (parité de direction/point d'application avec XDP) :
+            # un qdisc "root" classique sur `interface` ne shape que
+            # l'EGRESS. Le hook XDP est ingress-only et le trafic mesuré
+            # (voir _run_iperf_mbps/_run_pps_probe, reverse=True) arrive
+            # maintenant en ingress -- il faut donc shaper l'ingress ici
+            # aussi, via ifb0 + redirection mirred, exactement comme
+            # rate_limiter_v1.py::setup(). _setup_ifb()/_teardown_ifb()
+            # existaient déjà dans ce fichier mais n'étaient jamais
+            # appelées : run_combined_mode() avait sa propre implémentation
+            # tc restée sur l'ancien schéma (root, egress, pré-correctif).
+            _setup_ifb()
+            _run(["sudo", "tc", "qdisc", "del", "dev", interface, "ingress"], critical=False)
+            _run(["sudo", "tc", "qdisc", "del", "dev", IFB_DEV, "root"], critical=False)
+            _run(["sudo", "tc", "qdisc", "add", "dev", interface, "ingress"])
+            _run([
+                "sudo", "tc", "filter", "add", "dev", interface, "parent", "ffff:", "protocol", "ip",
+                "u32", "match", "u32", "0", "0",
+                "action", "mirred", "egress", "redirect", "dev", IFB_DEV,
+            ])
+            _run(["sudo", "tc", "qdisc", "add", "dev", IFB_DEV, "root", "handle", "1:", "htb", "default", "30"])
+            _run(["sudo", "tc", "class", "add", "dev", IFB_DEV, "parent", "1:", "classid", "1:1", "htb",
                   "rate", rl_settings["rate"], "ceil", rl_settings["rate"],
                   "burst", rl_settings["burst"], "cburst", rl_settings["burst"]])
-            _run(["sudo", "tc", "filter", "add", "dev", interface, "protocol", "ip", "parent", "1:0", "prio", "1", "u32",
+            # sport OU dport (deux règles) : avec -R, les données mesurées
+            # entrent avec sport == IPERF_PORT (c'est le serveur qui les
+            # envoie) -- ne filtrer que sur dport les aurait laissées hors
+            # classe 1:1, donc non limitées. Même symétrie que
+            # rate_limiter_v1.py::setup() et xdp_rate_limiter() (rate_limiter.c).
+            _run(["sudo", "tc", "filter", "add", "dev", IFB_DEV, "protocol", "ip", "parent", "1:0", "prio", "1", "u32",
+                  "match", "ip", "sport", str(IPERF_PORT), "0xffff", "flowid", "1:1"])
+            _run(["sudo", "tc", "filter", "add", "dev", IFB_DEV, "protocol", "ip", "parent", "1:0", "prio", "2", "u32",
                   "match", "ip", "dport", str(IPERF_PORT), "0xffff", "flowid", "1:1"])
             after_result = _run_iperf_mbps(rl_settings["duration"])
             after_mbps = after_result["mbps"]

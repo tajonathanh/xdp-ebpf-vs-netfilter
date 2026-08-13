@@ -143,7 +143,7 @@ def _run_warmup(server_ip: str, port: int, duration: int = 2):
         pass
     if shutil.which("iperf3"):
         try:
-            subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-J"],
+            subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-R", "-J"],
                             capture_output=True, timeout=duration + 10)
         except (subprocess.TimeoutExpired, OSError):
             pass
@@ -161,7 +161,7 @@ def _run_pps_probe(server_ip: str, port: int, duration: int = 3, packet_len: int
     if not shutil.which("iperf3"):
         return {"packets": None, "pps": None, "error": "iperf3_not_available"}
     proc = subprocess.run(
-        ["iperf3", "-c", server_ip, "-p", str(port), "-u", "-b", "0", "-l", str(packet_len), "-t", str(duration), "-J"],
+        ["iperf3", "-c", server_ip, "-p", str(port), "-u", "-b", "0", "-l", str(packet_len), "-t", str(duration), "-R", "-J"],
         capture_output=True, text=True,
     )
     try:
@@ -192,7 +192,7 @@ def _run_concurrent_clients(server_ip: str, port: int, duration: int, n_clients:
 
     def _one_client():
         proc = subprocess.run(
-            ["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-J"],
+            ["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-R", "-J"],
             capture_output=True, text=True,
         )
         return _parse_iperf_json(proc.stdout)
@@ -269,6 +269,42 @@ def get_interface():
     return INTERFACE
 
 
+# Nom du device ifb utilisé pour pouvoir appliquer un qdisc classique
+# (htb) sur de l'ingress. Un qdisc "root" ne s'applique nativement qu'à
+# l'egress ; ifb + une redirection "mirred egress redirect" est la façon
+# standard de shaper de l'ingress avec tc. Voir le commentaire dans
+# _setup_ifb() ci-dessous pour le rationale complet.
+IFB_DEV = os.environ.get("IFB_DEV", "ifb0")
+
+
+def _setup_ifb():
+    """Crée (si besoin) et active le device ifb utilisé pour rediriger
+    l'ingress de INTERFACE vers un qdisc classique (htb) attaché en tant
+    que root sur ce device ifb.
+
+    ALIGNEMENT AVEC XDP : le programme XDP du rate limiter (rate_limiter.c)
+    n'agit que sur l'ingress (SEC("xdp") est toujours accroché en entrée),
+    et main_xdp.py utilise iperf3 -R pour que le trafic mesuré arrive bien
+    en ingress sur la machine testée. Avant ce correctif, ce script
+    limitait au contraire l'EGRESS (qdisc "root" classique + iperf3 sans
+    -R, donc trafic sortant) : les deux stacks ne bridaient donc pas le
+    même sens de trafic, rendant packet_loss_pct / throughput_mbps non
+    comparables entre les deux CSV. Voir aussi test() plus bas (ajout de
+    -R sur tous les appels iperf3) qui doit être changé en même temps que
+    cette fonction.
+    """
+    _run(["sudo", "modprobe", "ifb", "numifbs=1"], critical=False)
+    # "ip link add" échoue (non-critique) si ifb0 existe déjà d'un run
+    # précédent -- c'est attendu et sans conséquence.
+    _run(["sudo", "ip", "link", "add", IFB_DEV, "type", "ifb"], critical=False)
+    _run(["sudo", "ip", "link", "set", "dev", IFB_DEV, "up"])
+
+
+def _teardown_ifb():
+    _run(["sudo", "ip", "link", "set", "dev", IFB_DEV, "down"], critical=False)
+    _run(["sudo", "ip", "link", "del", IFB_DEV], critical=False)
+
+
 def get_profile_settings(profile: str) -> dict:
     return {
         "simple": {"rate": "8mbit", "burst": "32k", "duration": 4, "streams": 1},
@@ -279,19 +315,50 @@ def get_profile_settings(profile: str) -> dict:
 
 def setup(iface):
     profile_settings = get_profile_settings(TRAFFIC_PROFILE)
+    _setup_ifb()
+
     # Non-critical: deleting a qdisc that doesn't exist yet is expected on
     # a fresh run and must not stop the script.
-    _run(["sudo", "tc", "qdisc", "del", "dev", iface, "root"], critical=False)
-    _run(["sudo", "tc", "qdisc", "add", "dev", iface, "root", "handle", "1:", "htb", "default", "30"])
+    _run(["sudo", "tc", "qdisc", "del", "dev", iface, "ingress"], critical=False)
+    _run(["sudo", "tc", "qdisc", "del", "dev", IFB_DEV, "root"], critical=False)
+
+    # 1) Intercepte l'ingress de iface et redirige une copie vers ifb0,
+    #    où elle devient de l'"egress" du point de vue de ifb0 -- c'est ce
+    #    qui permet d'appliquer un qdisc classique (htb) dessus, alors
+    #    qu'un qdisc "root" seul ne peut jamais shaper que de l'egress.
+    _run(["sudo", "tc", "qdisc", "add", "dev", iface, "ingress"])
     _run([
-        "sudo", "tc", "class", "add", "dev", iface, "parent", "1:", "classid", "1:1", "htb",
+        "sudo", "tc", "filter", "add", "dev", iface, "parent", "ffff:", "protocol", "ip",
+        "u32", "match", "u32", "0", "0",
+        "action", "mirred", "egress", "redirect", "dev", IFB_DEV,
+    ])
+
+    # 2) htb classique sur ifb0, identique dans l'esprit à l'ancien setup
+    #    (même rate/burst par profil), simplement déplacé sur le device ifb.
+    _run(["sudo", "tc", "qdisc", "add", "dev", IFB_DEV, "root", "handle", "1:", "htb", "default", "30"])
+    _run([
+        "sudo", "tc", "class", "add", "dev", IFB_DEV, "parent", "1:", "classid", "1:1", "htb",
         "rate", profile_settings["rate"], "ceil", profile_settings["rate"], "burst", profile_settings["burst"], "cburst", profile_settings["burst"]
     ])
+
+    # 3) Filtre sur sport OU dport == IPERF_PORT (deux règles), et pas
+    #    seulement dport comme avant : avec iperf3 -R (voir test()), les
+    #    données mesurées entrent avec sport == IPERF_PORT (c'est le
+    #    serveur, port 5201, qui les envoie) et dport == port éphémère
+    #    côté client. Ne filtrer que sur dport aurait laissé passer tout
+    #    le trafic de mesure hors classe 1:1, donc non limité -- symétrie
+    #    volontaire avec xdp_rate_limiter() dans rate_limiter.c, qui fait
+    #    exactement ce dport != wport && sport != wport OR.
     _run([
-        "sudo", "tc", "filter", "add", "dev", iface, "protocol", "ip", "parent", "1:0", "prio", "1", "u32",
+        "sudo", "tc", "filter", "add", "dev", IFB_DEV, "protocol", "ip", "parent", "1:0", "prio", "1", "u32",
+        "match", "ip", "sport", str(IPERF_PORT), "0xffff", "flowid", "1:1"
+    ])
+    _run([
+        "sudo", "tc", "filter", "add", "dev", IFB_DEV, "protocol", "ip", "parent", "1:0", "prio", "2", "u32",
         "match", "ip", "dport", str(IPERF_PORT), "0xffff", "flowid", "1:1"
     ])
-    print(f"[rate_limiter_v1] Limitation {profile_settings['rate']} appliquée sur {iface} port {IPERF_PORT}")
+    print(f"[rate_limiter_v1] Limitation {profile_settings['rate']} appliquée sur l'ingress de {iface} "
+          f"(via {IFB_DEV}) port {IPERF_PORT}")
 
 
 def _parse_iperf_json(output: str):
@@ -327,7 +394,7 @@ def test(iface):
     for i in range(REPEATS):
         print(f"\n--- Débit sans limite (run {i+1}/{REPEATS}) ---")
         try:
-            before = subprocess.run(["iperf3", "-c", SERVER_IP, "-p", str(IPERF_PORT), "-t", str(duration), "-P", str(streams), "-J"], capture_output=True, text=True, timeout=duration + 15)
+            before = subprocess.run(["iperf3", "-c", SERVER_IP, "-p", str(IPERF_PORT), "-t", str(duration), "-P", str(streams), "-R", "-J"], capture_output=True, text=True, timeout=duration + 15)
         except subprocess.TimeoutExpired:
             print(f"[rate_limiter_v1] ATTENTION : iperf3 (sans limite) a expiré")
             before = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="timeout")
@@ -341,15 +408,19 @@ def test(iface):
             before_details.append(before_json)
 
         try:
-            q = subprocess.run(["tc", "qdisc", "show", "dev", iface], capture_output=True, text=True, timeout=10)
-            qdisc_states.append(q.stdout.strip())
+            q_iface = subprocess.run(["tc", "qdisc", "show", "dev", iface], capture_output=True, text=True, timeout=10)
+            q_ifb = subprocess.run(["tc", "qdisc", "show", "dev", IFB_DEV], capture_output=True, text=True, timeout=10)
+            # iface ne porte plus que le qdisc "ingress" + la redirection
+            # mirred ; le vrai htb (limite effective) vit sur IFB_DEV --
+            # voir setup(). Les deux sont loggués pour l'audit.
+            qdisc_states.append(f"{iface}:\n{q_iface.stdout.strip()}\n{IFB_DEV}:\n{q_ifb.stdout.strip()}")
         except (subprocess.TimeoutExpired, Exception):
             qdisc_states.append("")
 
         print(f"\n--- Débit avec limite {profile_settings['rate']} (run {i+1}/{REPEATS}) ---")
         setup(iface)
         try:
-            after = subprocess.run(["iperf3", "-c", SERVER_IP, "-p", str(IPERF_PORT), "-t", str(duration), "-P", str(streams), "-J"], capture_output=True, text=True, timeout=duration + 15)
+            after = subprocess.run(["iperf3", "-c", SERVER_IP, "-p", str(IPERF_PORT), "-t", str(duration), "-P", str(streams), "-R", "-J"], capture_output=True, text=True, timeout=duration + 15)
         except subprocess.TimeoutExpired:
             print(f"[rate_limiter_v1] ATTENTION : iperf3 (avec limite) a expiré")
             after = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="timeout")
@@ -405,8 +476,13 @@ def test(iface):
 
 
 def cleanup(iface):
+    # "root" gardé pour compatibilité si un ancien run (pré-ifb) a laissé
+    # un qdisc root en place sur iface ; sans effet sinon (non-critique).
     _run(["sudo", "tc", "qdisc", "del", "dev", iface, "root"], critical=False)
-    print(f"[rate_limiter_v1] Nettoyage OK sur {iface}")
+    _run(["sudo", "tc", "qdisc", "del", "dev", iface, "ingress"], critical=False)
+    _run(["sudo", "tc", "qdisc", "del", "dev", IFB_DEV, "root"], critical=False)
+    _teardown_ifb()
+    print(f"[rate_limiter_v1] Nettoyage OK sur {iface} (+ {IFB_DEV})")
 
 
 # ==========================================

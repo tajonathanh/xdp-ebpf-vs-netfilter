@@ -36,6 +36,7 @@ import socket
 import signal
 import atexit
 import shlex
+from urllib.parse import quote
 import subprocess
 import shutil
 import statistics
@@ -85,12 +86,19 @@ RUN_ID = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 MASTER_CSV = RESULTS_DIR / "master_results.csv"
 MASTER_FIELDNAMES = [
     "run_id", "timestamp", "script", "stack", "mode", "module", "target",
-    "traffic_profile", "concurrent_users", "status", "throughput_mbps",
-    "ping_avg_ms", "ping_loss_pct", "packet_loss_pct", "pps",
-    "cpu_softirq_pct", "cpu_context_switches", "ram_used_after_mb",
+    "traffic_profile", "concurrent_users", "attach_mode", "status",
+    "throughput_mbps", "ping_avg_ms", "ping_loss_pct", "packet_loss_pct",
+    "pps", "cpu_softirq_pct", "cpu_context_switches", "ram_used_after_mb",
     "ram_used_delta_mb", "test_duration_s",
     "extra_metrics_json",
 ]
+# NOTE (alignement inter-stack) : main_v1.py (netfilter/tc) écrit dans le
+# même master_results.csv et DOIT garder une MASTER_FIELDNAMES strictement
+# identique (mêmes colonnes, même ordre) à celle-ci, même si certaines
+# colonnes (ex: attach_mode) n'ont pas de sens pour l'autre stack -- sinon
+# le script lancé en second désaligne silencieusement ses lignes par
+# rapport à l'en-tête déjà écrit par le premier. Voir le commentaire
+# correspondant dans main_v1.py.
 
 
 def _append_master_row(row: dict) -> bool:
@@ -884,7 +892,16 @@ def _run_curl(payload: str = None) -> bool:
     pour la version qui traverse réellement le hook XDP en ingress."""
     url = f"http://{SERVER_IP}:{HTTP_PORT}/"
     if payload:
-        url += f"?probe={payload}"
+        # BUGFIX (2026-08-12) : meme bug que cote netfilter/tc
+        # (dpi_v1.py) -- un payload comme "union select" mis tel quel
+        # dans la query string produit une URL avec un espace brut,
+        # ce que curl rejette (URL malformee, returncode 3) : la
+        # signature n'atteint alors jamais le serveur, quel que soit
+        # le mecanisme de filtrage teste. quote() encode l'espace en
+        # %20 sans changer le contenu inspecte cote noyau (le DPI
+        # matche sur la chaine brute recue, qui inclut deja les
+        # caracteres pourcent-encodes tels quels dans la query string).
+        url += f"?probe={quote(payload)}"
     cmd = ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-m", "3", url]
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
@@ -957,7 +974,10 @@ def _run_curl_via_peer(payload: str = None) -> bool:
         return False
     url = f"http://{LOCAL_IP}:{HTTP_PORT}/"
     if payload:
-        url += f"?probe={payload}"
+        # BUGFIX (2026-08-12) : voir la note dans _run_curl() -- meme
+        # encodage necessaire ici, la requete part maintenant de
+        # SSH_HOST mais la construction de l'URL est identique.
+        url += f"?probe={quote(payload)}"
     remote_cmd = f"curl -s -o /dev/null -w '%{{http_code}}' -m 3 {shlex.quote(url)}"
     cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new",
            f"{SSH_USER}@{SSH_HOST}", remote_cmd]
@@ -1487,6 +1507,7 @@ def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, prof
         "target": SERVER_IP,
         "traffic_profile": profile,
         "concurrent_users": CONCURRENT_USERS,
+        "attach_mode": loader.mode,
         "status": status,
         "throughput_mbps": extra_metrics.get("throughput_mbps_mean", extra_metrics.get("after_limit_mbps_mean")),
         "ping_avg_ms": extra_metrics.get("ping_latency_ms_mean"),
