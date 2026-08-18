@@ -128,3 +128,35 @@ Cela permet de concaténer et d'analyser les résultats ensemble.
 > module (`firewall.c`, `rate_limiter.c`, `dpi.c`, `combined.c`) est
 > inchangée — seule la couche de pilotage Python est concernée par ce
 > correctif d'équivalence méthodologique.
+
+> **Correctif (2026-08-08) — direction du trafic (ingress vs egress)** :
+> un hook XDP natif est **ingress-only**. Comme `main_xdp.py` est toujours
+> le client iperf3/curl (`iperf3 -c SERVER_IP`), le trafic de test massif
+> partait en **egress** — invisible pour son propre hook. Avant ce
+> correctif : `kstat_rl_dropped = 0` et `after_limit_mbps ≈
+> before_limit_mbps` quelle que soit la limite configurée,
+> `kstat_dpi_legit` figé à 0, aucune détection DPI possible.
+>
+> - **Rate limiter + sondes TCP/UDP (firewall, dpi)** : `_run_iperf_client()`
+>   et `_run_pps_probe()` utilisent désormais `iperf3 -R` par défaut — le
+>   serveur iperf3 sur `SERVER_IP` pousse les données vers le DUT au lieu
+>   de l'inverse.
+> - **DPI (charge utile HTTP)** : pas d'équivalent `-R` pour une requête
+>   HTTP. Nouveau mécanisme optionnel activé par `SSH_USER`/`SSH_HOST` :
+>   un serveur HTTP local démarre sur le DUT, puis les requêtes `curl`
+>   sont déclenchées **depuis `SSH_HOST`, via SSH,** vers l'IP locale du
+>   DUT. Sans `SSH_USER`, repli automatique sur l'ancien comportement
+>   (non représentatif) avec avertissement.
+>
+> Confirmé en conditions réelles (VM) le 2026-08-10. Voir `README.md`
+> pour le détail complet, et le correctif symétrique du 2026-08-14 côté
+> `scripts/user_space/parameters.md` : `rate_limiter_v1.py` avait déjà ce
+> traitement mais il n'avait jamais été répliqué sur `main_v1.py`
+> (mode combiné), `firewall_v1.py` et `dpi_v1.py` avant cette date.
+>
+> **Point ouvert, non couvert par ce correctif** : `_check_port()` dans
+> `main_xdp.py` (module firewall) a le même défaut de direction que son
+> équivalent `firewall_v1.py` — voir la note correspondante dans
+> `scripts/user_space/parameters.md`. `allowed_port_80_ratio`/
+> `blocked_port_23_ratio` ne reflètent pas encore le comportement réel du
+> pare-feu du DUT sur aucune des deux stacks.

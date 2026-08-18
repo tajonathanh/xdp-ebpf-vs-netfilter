@@ -380,17 +380,30 @@ def setup():
     _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT), "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
     _run(["sudo", "iptables", "-A", "OUTPUT", "-p", "tcp", "--sport", str(HTTP_PORT), "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
     for sig, payload in SIGNATURES.items():
+        # BUGFIX (2026-08-14) : le payload est envoyé dans la query string
+        # via quote(payload) (voir _malicious_request plus bas), qui encode
+        # les caractères spéciaux -- l'espace de "union select" devient
+        # "%20" sur le fil. `-m string` compare des octets BRUTS du
+        # paquet : matcher "payload" tel quel ne trouvait donc jamais
+        # "union select" (avec un vrai espace), qui n'apparaît jamais sur
+        # le réseau. "malicious_payload_test"/"sqlmap" n'ont aucun
+        # caractère à encoder, donc quote() ne les change pas -- seul
+        # "union_select" était concerné, avec 0 détection dans tous les
+        # runs. On matche désormais la même forme encodée que celle
+        # réellement envoyée, pour les 3 signatures indifféremment (no-op
+        # pour les deux qui n'ont rien à encoder).
+        wire_payload = quote(payload)
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT),
-              "-m", "string", "--string", payload, "--algo", "bm", "--to", "256",
+              "-m", "string", "--string", wire_payload, "--algo", "bm", "--to", "256",
               "-j", "LOG", "--log-prefix", f"[DPI:{sig[:8]}] ", "--log-level", "4"])
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT),
-              "-m", "string", "--string", payload, "--algo", "bm", "--to", "256",
+              "-m", "string", "--string", wire_payload, "--algo", "bm", "--to", "256",
               "-j", "DROP"])
         _run(["sudo", "iptables", "-A", "OUTPUT", "-p", "tcp", "--dport", str(HTTP_PORT),
-              "-m", "string", "--string", payload, "--algo", "bm", "--to", "256",
+              "-m", "string", "--string", wire_payload, "--algo", "bm", "--to", "256",
               "-j", "LOG", "--log-prefix", f"[DPI:{sig[:8]}] ", "--log-level", "4"])
         _run(["sudo", "iptables", "-A", "OUTPUT", "-p", "tcp", "--dport", str(HTTP_PORT),
-              "-m", "string", "--string", payload, "--algo", "bm", "--to", "256",
+              "-m", "string", "--string", wire_payload, "--algo", "bm", "--to", "256",
               "-j", "DROP"])
     _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT), "-j", "ACCEPT"])
     _run(["sudo", "iptables", "-A", "OUTPUT", "-p", "tcp", "--dport", str(HTTP_PORT), "-j", "ACCEPT"])
@@ -577,7 +590,12 @@ def _fetch_iptables_rule_hits():
             continue
         packets = int(counter_match.group(1))
         for sig, payload in SIGNATURES.items():
-            if f"--string {payload}" in line and "-j DROP" in line:
+            # BUGFIX (2026-08-14) : setup() installe désormais les règles
+            # avec quote(payload) (voir sa note) -- il faut chercher la
+            # même forme ici, sinon la règle "union_select" (désormais
+            # "--string union%20select" dans iptables-save) ne matche
+            # plus jamais cette recherche sur le "payload" brut.
+            if f"--string {quote(payload)}" in line and "-j DROP" in line:
                 hits[sig] += packets
     return hits
 
@@ -671,7 +689,13 @@ def test():
             with open(cap) as f:
                 content = f.read()
             for sig, payload in SIGNATURES.items():
-                if payload in content:
+                # BUGFIX (2026-08-14) : le payload transite dans l'URL via
+                # quote(payload) (voir _malicious_request) -- même raison
+                # que dans setup()/_fetch_iptables_rule_hits() : chercher
+                # la forme brute ne trouve jamais "union select" (avec un
+                # vrai espace) dans une capture qui ne contient jamais que
+                # "union%20select" sur le fil.
+                if quote(payload) in content:
                     detections_acc[sig] += 1
         except FileNotFoundError:
             pass

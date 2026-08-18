@@ -580,7 +580,18 @@ def configure_dpi_maps(loader: XdpProgram, profile="simple"):
         # détection quel que soit le trafic envoyé. SIG_MAP_LEN doit rester
         # égal à SIG_LEN défini dans dpi.c / combined.c.
         SIG_MAP_LEN = 24
-        sigs = [b"malicious_payload_test", b"sqlmap", b"union select"]
+        # BUGFIX (2026-08-14) : le payload est envoyé dans la query string
+        # via quote() (voir _run_curl/_run_curl_via_peer), qui encode les
+        # caractères spéciaux -- l'espace de "union select" devient "%20"
+        # sur le fil. bpf_xdp_load_bytes()/scan_cb() comparent des octets
+        # BRUTS du paquet : stocker "union select" tel quel ne matchait
+        # donc jamais "union%20select", le seul octets réellement reçus
+        # côté ingress. Les deux autres signatures n'ont aucun caractère à
+        # encoder (quote() ne les change pas), donc seule "union_select"
+        # restait à 0 détection dans tous les runs. On stocke désormais la
+        # même forme encodée que celle réellement envoyée sur le fil, pour
+        # les 3 signatures indifféremment (no-op pour les deux autres).
+        sigs = [quote(s).encode() for s in ("malicious_payload_test", "sqlmap", "union select")]
         for idx, sig in enumerate(sigs):
             if len(sig) > SIG_MAP_LEN:
                 raise RuntimeError(f"signature DPI '{sig}' ({len(sig)} octets) dépasse SIG_MAP_LEN={SIG_MAP_LEN}")

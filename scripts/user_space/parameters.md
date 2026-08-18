@@ -104,3 +104,31 @@ Les mêmes variables de paramètres existent dans `scripts/eBPF/main_xdp.py`. El
 > mêmes constantes (durée de warm-up 2s, sondes de 3s) et les mêmes clés
 > de sortie, pour que les deux `master_results.csv` restent directement
 > concaténables sans renommage de colonnes.
+
+> **Correctif (2026-08-14) — direction du trafic** : `rate_limiter_v1.py`
+> shapait déjà correctement l'ingress (ifb0 + `mirred` + `iperf3 -R`), mais
+> ce choix n'était documenté nulle part et n'avait jamais été répliqué
+> ailleurs. Un audit croisé avec `xdp_ebpf` (voir `README.md` et
+> `etat_du_projet.md`, correctif du même jour) a montré que
+> `main_v1.py::run_combined_mode()` (implémentation de rate limiting propre
+> à ce mode, ne réutilisant pas `rate_limiter_v1.py`) shapait encore
+> l'**egress** via un simple `tc qdisc ... root`, et que les sondes débit
+> standardisées ajoutées le 2026-08-06 dans `firewall_v1.py`/`dpi_v1.py`
+> (`_run_iperf_tcp_probe`, `_run_pps_probe`) n'avaient jamais reçu `-R`.
+> Les trois fichiers reprennent désormais le même montage ifb0/`mirred`/`-R`
+> que `rate_limiter_v1.py`, symétrique du correctif XDP du 2026-08-08 (voir
+> `scripts/eBPF/parameters.md`).
+>
+> **⚠️ Tout CSV/JSON `netfilter_tc` généré avant le 2026-08-14 n'est plus
+> comparable** pour `throughput_mbps`/`pps`/`packet_loss_pct`/CPU en mode
+> `combined`, et pour `firewall`/`dpi` en mode individuel. Le mode
+> individuel `rate_limiter` seul n'est pas affecté (déjà correct).
+>
+> **Point ouvert, non couvert par ce correctif** : `_check_port()` dans
+> `firewall_v1.py` (`allowed_port_80_ratio`/`blocked_port_23_ratio`) teste
+> `nc -z SERVER_IP port` **depuis le DUT** — cette connexion sort par
+> `OUTPUT`, jamais filtrée par les règles `INPUT` que `setup()` installe.
+> Comme `SERVER_IP` héberge en permanence un serveur HTTP (port 80) et
+> rien sur le port 23 (voir `test_ssh.md` §1), ces deux ratios valent
+> structurellement ≈ 1.0 quel que soit l'état réel du pare-feu du DUT — ce
+> n'est pas encore corrigé.

@@ -159,7 +159,7 @@ def _run_warmup(server_ip: str, port: int, duration: int = 2):
         pass
     if shutil.which("iperf3"):
         try:
-            subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-J"],
+            subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-R", "-J"],
                             capture_output=True, timeout=duration + 10)
         except (subprocess.TimeoutExpired, OSError):
             pass
@@ -172,11 +172,18 @@ def _run_iperf_tcp_probe(server_ip: str, port: int, duration: int = 3) -> dict:
     (the firewall module has no "before/after limit" bracket to justify
     two runs per repeat). Gives firewall_v1.py a throughput_mbps figure
     directly comparable to the other modules' instead of leaving that
-    column empty."""
+    column empty.
+
+    BUGFIX (parité de direction avec XDP) : -R (reverse) ajouté, comme
+    rate_limiter_v1.py::test() et main_xdp.py::_run_iperf_client (voir
+    leur commentaire du 2026-08-08). Sans -R, ce test mesurait de
+    l'EGRESS (ce DUT -> server_ip), alors que le hook XDP est ingress-only
+    -- les deux stacks ne mesuraient donc pas le même sens de trafic, et
+    ne traversaient même pas les mêmes règles iptables (INPUT vs OUTPUT)."""
     if not shutil.which("iperf3"):
         return {"mbps": None, "error": "iperf3_not_available"}
     try:
-        proc = subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-J"],
+        proc = subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-R", "-J"],
                                capture_output=True, text=True, timeout=duration + 15)
         data = json.loads(proc.stdout)
         end = data.get("end", {})
@@ -193,12 +200,15 @@ def _run_iperf_tcp_probe(server_ip: str, port: int, duration: int = 3) -> dict:
 def _run_pps_probe(server_ip: str, port: int, duration: int = 3, packet_len: int = 64) -> dict:
     """Identical to rate_limiter_v1.py's _run_pps_probe: small-packet UDP
     burst, used here to derive the standardized pps/packet_loss_pct
-    metrics for the firewall module too."""
+    metrics for the firewall module too.
+
+    BUGFIX (parité de direction avec XDP) : -R ajouté -- voir le
+    commentaire de _run_iperf_tcp_probe() ci-dessus pour le rationale."""
     if not shutil.which("iperf3"):
         return {"packets": None, "pps": None, "error": "iperf3_not_available"}
     try:
         proc = subprocess.run(
-            ["iperf3", "-c", server_ip, "-p", str(port), "-u", "-b", "0", "-l", str(packet_len), "-t", str(duration), "-J"],
+            ["iperf3", "-c", server_ip, "-p", str(port), "-u", "-b", "0", "-l", str(packet_len), "-t", str(duration), "-R", "-J"],
             capture_output=True, text=True, timeout=duration + 15,
         )
         data = json.loads(proc.stdout)
