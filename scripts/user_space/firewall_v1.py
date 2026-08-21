@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import shutil
+import statistics
 import sys
 import atexit
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -61,6 +62,21 @@ HTTP_PORT = int(os.environ.get("HTTP_PORT", "80"))
 # sequential loop.
 CONCURRENT_USERS = int(os.environ.get("CONCURRENT_USERS", "1"))
 REPEATS = int(os.environ.get("REPEATS", "3"))
+# SSH_USER : si renseigné, active le déclenchement à distance du test de
+# ports (voir _check_port_via_peer) -- les tentatives de connexion aux
+# ports 80/23 sont alors émises DEPUIS SSH_HOST (par défaut SERVER_IP)
+# VERS ce DUT, au lieu de l'inverse. BUGFIX (2026-08-14) : sans ce
+# correctif, _check_port() faisait "nc -z SERVER_IP port" DEPUIS ce DUT --
+# cette connexion sort par OUTPUT (jamais filtrée par les règles INPUT
+# installées ci-dessous) et ne teste donc jamais le pare-feu du DUT.
+# Comme SERVER_IP fait tourner un serveur HTTP en permanence et rien sur
+# le port 23 (voir test_ssh.md), allowed_port_80_ratio/blocked_port_23_ratio
+# valaient structurellement ~1.0 quel que soit l'état réel des règles
+# INPUT du DUT. Voir dpi_v1.py pour le même mécanisme déjà en place côté
+# DPI. Laisser SSH_USER vide conserve l'ancien comportement (non fiable,
+# affiché avec un avertissement).
+SSH_USER = os.environ.get("SSH_USER", "")
+SSH_HOST = os.environ.get("SSH_HOST", SERVER_IP)
 RESULTS_FILE = Path(__file__).resolve().with_name("results") / f"firewall_v1_{TRAFFIC_PROFILE}.json"
 CSV_FILE = RESULTS_FILE.with_suffix('.csv')
 RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -159,7 +175,7 @@ def _run_warmup(server_ip: str, port: int, duration: int = 2):
         pass
     if shutil.which("iperf3"):
         try:
-            subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-R", "-J"],
+            subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-J"],
                             capture_output=True, timeout=duration + 10)
         except (subprocess.TimeoutExpired, OSError):
             pass
@@ -172,18 +188,11 @@ def _run_iperf_tcp_probe(server_ip: str, port: int, duration: int = 3) -> dict:
     (the firewall module has no "before/after limit" bracket to justify
     two runs per repeat). Gives firewall_v1.py a throughput_mbps figure
     directly comparable to the other modules' instead of leaving that
-    column empty.
-
-    BUGFIX (parité de direction avec XDP) : -R (reverse) ajouté, comme
-    rate_limiter_v1.py::test() et main_xdp.py::_run_iperf_client (voir
-    leur commentaire du 2026-08-08). Sans -R, ce test mesurait de
-    l'EGRESS (ce DUT -> server_ip), alors que le hook XDP est ingress-only
-    -- les deux stacks ne mesuraient donc pas le même sens de trafic, et
-    ne traversaient même pas les mêmes règles iptables (INPUT vs OUTPUT)."""
+    column empty."""
     if not shutil.which("iperf3"):
         return {"mbps": None, "error": "iperf3_not_available"}
     try:
-        proc = subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-R", "-J"],
+        proc = subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-J"],
                                capture_output=True, text=True, timeout=duration + 15)
         data = json.loads(proc.stdout)
         end = data.get("end", {})
@@ -200,15 +209,12 @@ def _run_iperf_tcp_probe(server_ip: str, port: int, duration: int = 3) -> dict:
 def _run_pps_probe(server_ip: str, port: int, duration: int = 3, packet_len: int = 64) -> dict:
     """Identical to rate_limiter_v1.py's _run_pps_probe: small-packet UDP
     burst, used here to derive the standardized pps/packet_loss_pct
-    metrics for the firewall module too.
-
-    BUGFIX (parité de direction avec XDP) : -R ajouté -- voir le
-    commentaire de _run_iperf_tcp_probe() ci-dessus pour le rationale."""
+    metrics for the firewall module too."""
     if not shutil.which("iperf3"):
         return {"packets": None, "pps": None, "error": "iperf3_not_available"}
     try:
         proc = subprocess.run(
-            ["iperf3", "-c", server_ip, "-p", str(port), "-u", "-b", "0", "-l", str(packet_len), "-t", str(duration), "-R", "-J"],
+            ["iperf3", "-c", server_ip, "-p", str(port), "-u", "-b", "0", "-l", str(packet_len), "-t", str(duration), "-J"],
             capture_output=True, text=True, timeout=duration + 15,
         )
         data = json.loads(proc.stdout)
@@ -490,15 +496,153 @@ def _parse_ping_stats(output):
     return stats
 
 
+def _get_local_ip(iface: str):
+    """Adresse IPv4 locale sur `iface`. Repris de dpi_v1.py -- utilisée par
+    _check_port_via_peer() pour indiquer à SSH_HOST quelle IP cibler
+    quand on lui demande de tester les ports de CE DUT."""
+    try:
+        res = subprocess.run(["ip", "-j", "addr", "show", "dev", iface],
+                              capture_output=True, text=True, timeout=10)
+        if res.returncode == 0:
+            addr_info = json.loads(res.stdout)
+            for entry in addr_info:
+                for a in entry.get("addr_info", []):
+                    if a.get("family") == "inet":
+                        return a.get("local")
+    except (subprocess.TimeoutExpired, OSError, json.JSONDecodeError, IndexError):
+        pass
+    return None
+
+
+_local_listener_procs = {}  # port -> Popen, un serveur par port testé
+LOCAL_IP = None  # résolu paresseusement par _ensure_local_http_server()
+_USE_SSH_PEER = False  # résolu une fois en tête de test()
+
+
+def _ensure_local_http_server(port: int):
+    """Démarre un service d'écoute local (python3 -m http.server) sur ce
+    DUT, sur `port`. Nécessaire pour _run_curl_via_peer() (port HTTP_PORT)
+    ET pour _check_port_via_peer() (ports HTTP_PORT et 23) : sans service
+    en écoute, un `nc -z`/`curl` échoué ne prouve rien -- ça arrive aussi
+    bien avec un pare-feu grand ouvert que correctement fermé, tant que
+    rien n'écoute derrière. Idempotent PAR PORT (voir main_xdp.py, même
+    correctif 2026-08-14 : un unique global `_local_http_server_proc`
+    valable pour un seul port à la fois faisait qu'un deuxième appel avec
+    un port différent trouvait ce global déjà défini et ne démarrait
+    jamais le second service)."""
+    global LOCAL_IP
+    LOCAL_IP = _get_local_ip(INTERFACE)
+    proc = _local_listener_procs.get(port)
+    if proc is not None and proc.poll() is None:
+        return
+    try:
+        r = subprocess.run(["nc", "-z", "-w", "1", "127.0.0.1", str(port)], capture_output=True, timeout=5)
+        if r.returncode == 0:
+            print(f"[*] Un service écoute déjà localement sur le port {port} -- on ne relance rien.")
+            return
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    try:
+        _local_listener_procs[port] = subprocess.Popen(
+            ["python3", "-m", "http.server", str(port)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        time.sleep(1)
+        print(f"[*] Service d'écoute local démarré sur le port {port} (IP {LOCAL_IP}) "
+              f"pour un test déclenché depuis {SSH_HOST}.")
+    except OSError as e:
+        print(f"[!] Impossible de démarrer le service d'écoute local sur le port {port} ({e}).")
+
+
+def _stop_local_http_server():
+    for proc in _local_listener_procs.values():
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    _local_listener_procs.clear()
+
+
+atexit.register(_stop_local_http_server)
+
+
+def _check_port_via_peer(port: int) -> bool:
+    """Équivalent de l'ancien _check_port(), MAIS déclenché DEPUIS SSH_HOST
+    (par défaut SERVER_IP) VERS l'IP locale de ce DUT, via SSH -- pour que
+    la tentative de connexion traverse réellement la chaîne INPUT du DUT
+    au lieu de sortir en OUTPUT (voir le commentaire sur SSH_USER plus
+    haut pour le rationale complet). Nécessite SSH_USER renseigné et un
+    accès SSH sans mot de passe DUT -> SSH_HOST déjà en place (voir
+    test_ssh.md)."""
+    if not SSH_USER or not LOCAL_IP:
+        return False
+    remote_cmd = f"nc -z -w 2 {LOCAL_IP} {port}"
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new",
+           f"{SSH_USER}@{SSH_HOST}", remote_cmd]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return res.returncode == 0
+
+
+def _aggregate_repeats(runs):
+    """BUGFIX (2026-08-14) : jusqu'ici, chaque script individuel netfilter
+    faisait la moyenne de quelques champs À LA MAIN, à l'intérieur de la
+    boucle REPEATS, et ne conservait jamais le détail brut par répétition
+    -- une fois le script terminé, impossible de revoir la valeur de la
+    répétition 2 sur 3, ni d'avoir un écart-type. Contrairement à
+    main_xdp.py::_aggregate_repeats() (dont cette fonction est une copie
+    conforme), qui garde `runs` (une entrée brute par répétition) et
+    calcule moyenne/médiane/écart-type pour CHAQUE métrique numérique. Une
+    valeur manquante (None) sur une répétition n'entache pas la moyenne
+    des autres (contrairement à un simple compteur/ratio qui mélangeait
+    les échecs partiels sans marqueur)."""
+    if not runs:
+        return {"repeats_completed": 0, "runs": []}
+    keys = set()
+    for r in runs:
+        keys.update(r.keys())
+    aggregated = {"repeats_completed": len(runs), "runs": runs}
+    for key in sorted(keys):
+        values = [r[key] for r in runs if r.get(key) is not None]
+        numeric_values = [float(v) for v in values if isinstance(v, (int, float))]
+        if not numeric_values:
+            continue
+        aggregated[f"{key}_mean"] = statistics.mean(numeric_values)
+        aggregated[f"{key}_median"] = statistics.median(numeric_values)
+        aggregated[f"{key}_stdev"] = statistics.pstdev(numeric_values) if len(numeric_values) > 0 else 0.0
+    return aggregated
+
+
 def test():
+    global _USE_SSH_PEER
     test_start = time.monotonic()
     _run_warmup(SERVER_IP, IPERF_PORT, duration=2)
+
+    if SSH_USER:
+        _ensure_local_http_server(HTTP_PORT)
+        _ensure_local_http_server(23)
+        _USE_SSH_PEER = LOCAL_IP is not None
+        if not _USE_SSH_PEER:
+            print(f"[!] SSH_USER configuré mais impossible de déterminer l'IP locale sur "
+                  f"{INTERFACE} -- repli sur l'ancien test (ce DUT -> SERVER_IP, non fiable).")
+    else:
+        _USE_SSH_PEER = False
+        print("[!] SSH_USER non configuré : le test de ports utilise \"nc -z SERVER_IP port\" "
+              "depuis ce DUT (OUTPUT, jamais filtré par les règles INPUT testées) -- "
+              "allowed_port_80_ratio/blocked_port_23_ratio ne reflètent pas le pare-feu réel de "
+              "ce DUT. Voir SSH_USER/SSH_HOST pour un test fiable (nc déclenché depuis SSH_HOST "
+              "vers ce DUT, en ingress).")
 
     ping_latencies = []
     ping_stats_list = []
     allowed_counts = 0
     blocked_counts = 0
     stateful_rules = []
+    runs = []
 
     for i in range(REPEATS):
         ping_count = 3
@@ -536,6 +680,8 @@ def test():
         # CONCURRENT_USERS should vary the load shape, as an explicit,
         # controlled parameter set per run.
         def _check_port(port):
+            if _USE_SSH_PEER:
+                return _check_port_via_peer(port)
             r = subprocess.run(["nc", "-z", "-v", "-w", "2", SERVER_IP, str(port)], capture_output=True, text=True)
             return r.returncode == 0
 
@@ -554,6 +700,14 @@ def test():
 
         rules = subprocess.run(["sudo", "iptables", "-S", "INPUT"], capture_output=True, text=True)
         stateful_rules.append(rules.stdout.strip().splitlines()[:10])
+
+        runs.append({
+            "ping_avg_ms": ping_stats["rtt_avg_ms"],
+            "ping_loss_pct": ping_stats["packet_loss_pct"],
+            "ping_jitter_ms": ping_stats["rtt_mdev_ms"],
+            "port_80_allowed": allowed_ok,
+            "port_23_blocked": blocked_ok,
+        })
 
     print("\n--- Flood pps sur port bloqué (23) ---")
     pps_flood = _run_pps_flood(SERVER_IP, 23, duration=3)
@@ -586,6 +740,7 @@ def test():
         "ping_stats": ping_stats_list,
         "allowed_port_80_ratio": allowed_counts / REPEATS,
         "blocked_port_23_ratio": blocked_counts / REPEATS,
+        "port_check_via_ssh_peer": _USE_SSH_PEER,
         "stateful_rules_sample": stateful_rules,
         "pps_flood": pps_flood,
         "throughput_mbps": iperf_tcp.get("mbps"),  # standardized alias
@@ -594,6 +749,7 @@ def test():
         "packet_loss_pct": _packet_loss_pct(pps_probe),  # standardized alias
         "test_duration_s": round(time.monotonic() - test_start, 3),
     }
+    results.update(_aggregate_repeats(runs))
     print("\n--- Résultats firewall ---")
     print(json.dumps(results, indent=2))
     return results

@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import shutil
+import statistics
 import sys
 import signal
 import atexit
@@ -378,6 +379,26 @@ def _parse_iperf_json(output: str):
         return None
 
 
+def _aggregate_repeats(runs):
+    """Voir firewall_v1.py::_aggregate_repeats pour le rationale complet
+    (BUGFIX 2026-08-14, copie conforme de main_xdp.py::_aggregate_repeats)."""
+    if not runs:
+        return {"repeats_completed": 0, "runs": []}
+    keys = set()
+    for r in runs:
+        keys.update(r.keys())
+    aggregated = {"repeats_completed": len(runs), "runs": runs}
+    for key in sorted(keys):
+        values = [r[key] for r in runs if r.get(key) is not None]
+        numeric_values = [float(v) for v in values if isinstance(v, (int, float))]
+        if not numeric_values:
+            continue
+        aggregated[f"{key}_mean"] = statistics.mean(numeric_values)
+        aggregated[f"{key}_median"] = statistics.median(numeric_values)
+        aggregated[f"{key}_stdev"] = statistics.pstdev(numeric_values) if len(numeric_values) > 0 else 0.0
+    return aggregated
+
+
 def test(iface):
     profile_settings = get_profile_settings(TRAFFIC_PROFILE)
     duration = profile_settings["duration"]
@@ -391,6 +412,7 @@ def test(iface):
     qdisc_states = []
     before_details = []
     after_details = []
+    runs = []
     for i in range(REPEATS):
         print(f"\n--- Débit sans limite (run {i+1}/{REPEATS}) ---")
         try:
@@ -433,6 +455,14 @@ def test(iface):
             after_list.append(after_json["mbps"])
             after_details.append(after_json)
 
+        runs.append({
+            "before_limit_mbps": before_json["mbps"] if before_json else None,
+            "after_limit_mbps": after_json["mbps"] if after_json else None,
+            "before_limit_retransmits": before_json["retransmits"] if before_json else None,
+            "after_limit_retransmits": after_json["retransmits"] if after_json else None,
+            "after_limit_lost_packets": after_json["lost_packets"] if after_json else None,
+        })
+
     print("\n--- Sondage pps (UDP, petits paquets, sous limite) ---")
     pps_probe = _run_pps_probe(SERVER_IP, IPERF_PORT, duration=3)
 
@@ -470,6 +500,7 @@ def test(iface):
         "concurrent_clients": concurrent_clients,
         "test_duration_s": round(time.monotonic() - test_start, 3),
     }
+    results.update(_aggregate_repeats(runs))
     print("\n--- Résultats rate limiter ---")
     print(json.dumps(results, indent=2))
     return results

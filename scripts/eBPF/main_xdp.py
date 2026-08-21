@@ -86,9 +86,10 @@ RUN_ID = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 MASTER_CSV = RESULTS_DIR / "master_results.csv"
 MASTER_FIELDNAMES = [
     "run_id", "timestamp", "script", "stack", "mode", "module", "target",
-    "traffic_profile", "concurrent_users", "attach_mode", "status",
-    "throughput_mbps", "ping_avg_ms", "ping_loss_pct", "packet_loss_pct",
-    "pps", "cpu_softirq_pct", "cpu_context_switches", "ram_used_after_mb",
+    "traffic_profile", "interface", "concurrent_users", "attach_mode",
+    "repeats", "repeats_completed", "status", "throughput_mbps",
+    "ping_avg_ms", "ping_loss_pct", "packet_loss_pct", "pps",
+    "cpu_softirq_pct", "cpu_context_switches", "ram_used_after_mb",
     "ram_used_delta_mb", "test_duration_s",
     "extra_metrics_json",
 ]
@@ -99,6 +100,10 @@ MASTER_FIELDNAMES = [
 # le script lancé en second désaligne silencieusement ses lignes par
 # rapport à l'en-tête déjà écrit par le premier. Voir le commentaire
 # correspondant dans main_v1.py.
+# BUGFIX (2026-08-14) : "interface", "repeats" et "repeats_completed"
+# manquaient ici -- ajoutés, avec le même correctif de parité côté
+# main_v1.py (dont MASTER_FIELDNAMES avait aussi perdu "attach_mode" en
+# cours de route).
 
 
 def _append_master_row(row: dict) -> bool:
@@ -921,22 +926,31 @@ def _run_curl(payload: str = None) -> bool:
         return False
 
 
-_local_http_server_proc = None
+_local_listener_procs = {}  # port -> Popen, un serveur par port testé
 LOCAL_IP = None  # résolu paresseusement par _ensure_local_http_server()
 
 
 def _ensure_local_http_server(port: int):
-    """Démarre un serveur HTTP local (python3 -m http.server) sur ce DUT.
-    Nécessaire UNIQUEMENT pour _run_curl_via_peer() : le serveur HTTP
-    "historique" utilisé par les autres sondes (firewall port_80_allowed,
-    test de connectivité en tête de script, etc.) continue de tourner sur
-    SERVER_IP comme avant -- inchangé. Idempotent : ne relance rien si un
-    service écoute déjà en local sur ce port (démarré manuellement par
-    exemple)."""
-    global _local_http_server_proc, LOCAL_IP
+    """Démarre un service d'écoute local (python3 -m http.server) sur ce
+    DUT, sur `port`. Nécessaire pour _run_curl_via_peer() (port HTTP_PORT)
+    ET pour _check_port_via_peer() (voir plus bas, ports HTTP_PORT et 23) :
+    sans service en écoute, un `nc -z`/`curl` échoué ne prouve rien -- ça
+    arrive aussi bien avec un firewall grand ouvert que correctement
+    fermé, tant que rien n'écoute derrière. Idempotent PAR PORT : ne
+    relance rien si un service écoute déjà localement dessus (démarré
+    manuellement, ou par un appel précédent pour ce même port).
+
+    BUGFIX (2026-08-14) : reposait auparavant sur un unique
+    `_local_http_server_proc` global, valable pour un seul port à la fois
+    -- un deuxième appel avec un port différent (ex: 23 pour
+    _check_port_via_peer) trouvait ce global déjà défini pour HTTP_PORT et
+    retournait immédiatement sans jamais démarrer le second service. Passé
+    à un dict `port -> Popen` pour suivre plusieurs ports indépendamment."""
+    global LOCAL_IP
     LOCAL_IP = _get_local_ip(INTERFACE)
-    if _local_http_server_proc is not None and _local_http_server_proc.poll() is None:
-        return  # déjà démarré par ce script
+    proc = _local_listener_procs.get(port)
+    if proc is not None and proc.poll() is None:
+        return  # déjà démarré par ce script pour CE port
     try:
         r = subprocess.run(["nc", "-z", "-w", "1", "127.0.0.1", str(port)], capture_output=True, timeout=5)
         if r.returncode == 0:
@@ -945,26 +959,26 @@ def _ensure_local_http_server(port: int):
     except (subprocess.TimeoutExpired, OSError):
         pass
     try:
-        _local_http_server_proc = subprocess.Popen(
+        _local_listener_procs[port] = subprocess.Popen(
             ["python3", "-m", "http.server", str(port)],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         time.sleep(1)
-        print(f"[*] Serveur HTTP local démarré sur le port {port} (IP {LOCAL_IP}) "
-              f"pour le test DPI déclenché depuis {SSH_HOST}.")
+        print(f"[*] Service d'écoute local démarré sur le port {port} (IP {LOCAL_IP}) "
+              f"pour un test déclenché depuis {SSH_HOST}.")
     except OSError as e:
-        print(f"[!] Impossible de démarrer le serveur HTTP local ({e}) -- _run_curl_via_peer échouera.")
+        print(f"[!] Impossible de démarrer le service d'écoute local sur le port {port} ({e}).")
 
 
 def _stop_local_http_server():
-    global _local_http_server_proc
-    if _local_http_server_proc is not None and _local_http_server_proc.poll() is None:
-        _local_http_server_proc.terminate()
-        try:
-            _local_http_server_proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            _local_http_server_proc.kill()
-    _local_http_server_proc = None
+    for proc in _local_listener_procs.values():
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    _local_listener_procs.clear()
 
 
 atexit.register(_stop_local_http_server)
@@ -1015,12 +1029,19 @@ def _run_iperf_client(duration=4, reverse=True) -> dict:
     before_limit_mbps, quelle que soit la limite configurée (voir
     diagnostics.kernel_stats_timeline). Avec `-R`, le volume mesuré par
     iperf3 correspond maintenant à ce que le hook XDP voit réellement et
-    peut effectivement limiter/compter. Le côté netfilter/tc n'a PAS
-    besoin du même changement : `tc` applique sa qdisc racine en EGRESS
-    par défaut, donc rate_limiter_v1.py limite déjà correctement les
-    données que ce même hôte envoie -- c'est le point d'application
-    naturel de chaque mécanisme (XDP=ingress, tc=egress) qui diffère, pas
-    un oubli de portage."""
+    peut effectivement limiter/compter.
+
+    CORRECTIF (2026-08-14) : ce docstring affirmait auparavant que
+    "netfilter/tc n'a pas besoin du même changement" (tc appliquerait sa
+    qdisc racine en egress par défaut, point final). C'était incomplet :
+    un audit croisé des deux stacks a montré que
+    main_v1.py::run_combined_mode() (implémentation du rate limiter
+    propre au mode combiné, distincte de rate_limiter_v1.py) shapait
+    encore l'egress via un tc qdisc "root" simple, ce qui ne correspondait
+    plus au sens de trafic mesuré une fois -R généralisé ici. Voir
+    main_v1.py::_run_iperf_mbps et le README.md (correctif du 2026-08-14)
+    pour le détail complet : netfilter/tc utilise désormais le même
+    schéma ifb0/mirred + -R que ce fichier, pour rester comparable."""
     cmd = ["iperf3", "-c", SERVER_IP, "-p", str(IPERF_PORT), "-t", str(duration), "-J"]
     if reverse:
         cmd.append("-R")
@@ -1033,7 +1054,15 @@ def _run_iperf_client(duration=4, reverse=True) -> dict:
         lost_packets = end.get("sum_received", {}).get("lost_packets")
         return {"mbps": bits / 1_000_000, "retransmits": retransmits, "lost_packets": lost_packets}
     except (subprocess.TimeoutExpired, OSError, ValueError, json.JSONDecodeError):
-        return {"mbps": 0.0, "retransmits": None, "lost_packets": None}
+        # BUGFIX (2026-08-21) : un échec réel (timeout, JSON vide/invalide --
+        # ex: iperf3 qui rate sa connexion pendant la reconfiguration tc/ifb0)
+        # renvoyait mbps=0.0, indiscernable d'une vraie mesure à débit nul.
+        # _aggregate_repeats() ne pouvait alors pas exclure ce point de la
+        # moyenne (il exclut correctement les None, pas un faux 0.0), ce qui
+        # tirait after_limit_mbps_mean vers le bas de façon trompeuse à
+        # chaque échec silencieux. None, comme pour retransmits/lost_packets
+        # juste à côté, qui l'étaient déjà.
+        return {"mbps": None, "retransmits": None, "lost_packets": None}
 
 def _firewall_test_params(profile):
     """Mêmes valeurs que test() dans firewall_v1.py : nombre de pings et de
@@ -1077,7 +1106,44 @@ def execute_traffic_plan(profile, module_name, loader=None, repeat_index=0, tota
         metrics["ping_loss_pct"] = ping_stats["packet_loss_pct"]
         metrics["ping_jitter_ms"] = ping_stats["rtt_mdev_ms"]
 
+        # BUGFIX (2026-08-14) : voir _run_curl_via_peer -- même raison,
+        # même mécanisme. `nc -z SERVER_IP port` depuis CE DUT teste la
+        # joignabilité de SERVER_IP (chemin OUTPUT du DUT, jamais soumis
+        # aux règles allowed_ports/blocked_ports du hook XDP ingress-only).
+        # Ça ne peut détecter aucune régression du firewall : SERVER_IP
+        # héberge en permanence un serveur HTTP (port 80 -> "allowed"
+        # toujours vrai) et rien sur le port 23 (-> "blocked" toujours
+        # vrai), indépendamment de ce que fait réellement xdp_firewall().
+        # Comme pour la DPI : si SSH_USER est configuré, on déclenche le
+        # test DEPUIS SSH_HOST VERS l'IP locale de ce DUT (ingress réel),
+        # avec un vrai service qui écoute localement sur chaque port testé
+        # (sinon "connexion échouée" ne prouve rien : ça arrive aussi bien
+        # avec un firewall grand ouvert que correctement fermé, tant que
+        # rien n'écoute). Repli sur l'ancien comportement (egress, non
+        # représentatif) si SSH_USER n'est pas configuré.
+        if SSH_USER:
+            _ensure_local_http_server(HTTP_PORT)
+            _ensure_local_http_server(23)
+        use_ssh_peer_for_ports = bool(SSH_USER and LOCAL_IP)
+        if SSH_USER and not LOCAL_IP and repeat_index == 0:
+            print(f"[!] SSH_USER configuré mais IP locale introuvable sur {INTERFACE} -- "
+                  f"port_80_allowed/port_23_blocked repli sur l'ancien test (egress, non représentatif).")
+
+        def _check_port_via_peer(port):
+            if not use_ssh_peer_for_ports:
+                return False
+            remote_cmd = f"nc -z -w 2 {LOCAL_IP} {port}"
+            cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new",
+                   f"{SSH_USER}@{SSH_HOST}", remote_cmd]
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+                return r.returncode == 0
+            except (subprocess.TimeoutExpired, OSError):
+                return False
+
         def _check_port(port):
+            if use_ssh_peer_for_ports:
+                return _check_port_via_peer(port)
             r = subprocess.run(["nc", "-z", "-v", "-w", "2", SERVER_IP, str(port)], capture_output=True, text=True)
             return r.returncode == 0
 
@@ -1086,6 +1152,7 @@ def execute_traffic_plan(profile, module_name, loader=None, repeat_index=0, tota
 
         blocked_results = _run_concurrent(_check_port, [(23,) for _ in range(params["port_attempts"])], CONCURRENT_USERS)
         metrics["port_23_blocked"] = not any(blocked_results) if blocked_results else True
+        metrics["port_check_via_ssh_peer"] = use_ssh_peer_for_ports
 
         # Comme firewall_v1.py : le flood pps ne se mesure qu'une fois, après
         # la dernière répétition — pas à chaque répétition, pour rester
@@ -1201,7 +1268,7 @@ def execute_traffic_plan(profile, module_name, loader=None, repeat_index=0, tota
         metrics["before_limit_mbps"] = before_mbps
         metrics["before_limit_retransmits"] = before_result["retransmits"]
         metrics["before_limit_lost_packets"] = before_result["lost_packets"]
-        print(f"[Mesure] Débit sans limite : {before_mbps:.2f} Mbps")
+        print(f"[Mesure] Débit sans limite : {'échec de la mesure' if before_mbps is None else f'{before_mbps:.2f} Mbps'}")
         if diagnostics is not None and loader is not None:
             diagnostics["kernel_stats_timeline"].append(
                 _kernel_stats_snapshot_diag(loader, "rate_limiter", f"repeat{repeat_index}_after_before_pass"))
@@ -1222,8 +1289,13 @@ def execute_traffic_plan(profile, module_name, loader=None, repeat_index=0, tota
         metrics["after_limit_retransmits"] = after_result["retransmits"]
         metrics["after_limit_lost_packets"] = after_result["lost_packets"]
         metrics["throughput_mbps"] = after_mbps  # conservé pour compat. des lecteurs existants
-        metrics["reduction_mbps"] = before_mbps - after_mbps
-        print(f"[Mesure] Débit avec limite {rl_settings['rate_bps'] * 8 / 1_000_000:.0f} Mbit/s : {after_mbps:.2f} Mbps")
+        # BUGFIX (2026-08-21) : before_mbps/after_mbps peuvent désormais être
+        # None (échec réel d'iperf3, voir _run_iperf_client) au lieu d'un faux
+        # 0.0 -- protéger la soustraction et le formatage contre ce cas,
+        # comme le fait déjà main_v1.py::run_combined_mode() pour la même
+        # métrique.
+        metrics["reduction_mbps"] = (before_mbps - after_mbps) if before_mbps is not None and after_mbps is not None else None
+        print(f"[Mesure] Débit avec limite {rl_settings['rate_bps'] * 8 / 1_000_000:.0f} Mbit/s : {'échec de la mesure' if after_mbps is None else f'{after_mbps:.2f} Mbps'}")
         if diagnostics is not None and loader is not None:
             diagnostics["kernel_stats_timeline"].append(
                 _kernel_stats_snapshot_diag(loader, "rate_limiter", f"repeat{repeat_index}_after_after_pass"))
@@ -1517,8 +1589,11 @@ def run_benchmark_cycle(o_file, function_name, map_config_fn, module_label, prof
         "module": module_label,
         "target": SERVER_IP,
         "traffic_profile": profile,
+        "interface": INTERFACE,
         "concurrent_users": CONCURRENT_USERS,
         "attach_mode": loader.mode,
+        "repeats": REPEATS,
+        "repeats_completed": results["repeats_completed"],
         "status": status,
         "throughput_mbps": extra_metrics.get("throughput_mbps_mean", extra_metrics.get("after_limit_mbps_mean")),
         "ping_avg_ms": extra_metrics.get("ping_latency_ms_mean"),

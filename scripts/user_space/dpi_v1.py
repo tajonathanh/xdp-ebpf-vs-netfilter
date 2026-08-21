@@ -5,6 +5,7 @@ import re
 import shlex
 import subprocess
 import shutil
+import statistics
 import sys
 import signal
 import atexit
@@ -581,11 +582,22 @@ def _fetch_iptables_rule_hits():
         return {sig: None for sig in SIGNATURES}
     hits = {sig: 0 for sig in SIGNATURES}
     for line in res.stdout.splitlines():
+        # BUGFIX (2026-08-14) : les backends nf_tables d'iptables (voir
+        # extra_metrics["environment"]["iptables_version"], ex: "iptables
+        # v1.8.11 (nf_tables)") entourent la valeur de guillemets dans
+        # `iptables-save` ("--string \"malicious_payload_test\""), contrairement
+        # au backend legacy ("--string malicious_payload_test" sans
+        # guillemets). La comparaison ne tenait compte que de la forme sans
+        # guillemets -- hits restait à 0 pour LES 3 signatures sur un
+        # backend nf_tables, quel que soit leur encodage (pas seulement
+        # union_select). On retire les guillemets de la ligne avant de
+        # comparer, ce qui reste un no-op sur le format legacy.
+        line_unquoted = line.replace('"', '')
         # BUGFIX (2026-08-12): les regles DROP qui bloquent reellement
         # le trafic vivent maintenant aussi sur OUTPUT (voir setup()).
-        if "-A INPUT" not in line and "-A OUTPUT" not in line:
+        if "-A INPUT" not in line_unquoted and "-A OUTPUT" not in line_unquoted:
             continue
-        counter_match = re.match(r"\[(\d+):(\d+)\]", line.strip())
+        counter_match = re.match(r"\[(\d+):(\d+)\]", line_unquoted.strip())
         if not counter_match:
             continue
         packets = int(counter_match.group(1))
@@ -595,9 +607,29 @@ def _fetch_iptables_rule_hits():
             # même forme ici, sinon la règle "union_select" (désormais
             # "--string union%20select" dans iptables-save) ne matche
             # plus jamais cette recherche sur le "payload" brut.
-            if f"--string {quote(payload)}" in line and "-j DROP" in line:
+            if f"--string {quote(payload)}" in line_unquoted and "-j DROP" in line_unquoted:
                 hits[sig] += packets
     return hits
+
+
+def _aggregate_repeats(runs):
+    """Voir firewall_v1.py::_aggregate_repeats pour le rationale complet
+    (BUGFIX 2026-08-14, copie conforme de main_xdp.py::_aggregate_repeats)."""
+    if not runs:
+        return {"repeats_completed": 0, "runs": []}
+    keys = set()
+    for r in runs:
+        keys.update(r.keys())
+    aggregated = {"repeats_completed": len(runs), "runs": runs}
+    for key in sorted(keys):
+        values = [r[key] for r in runs if r.get(key) is not None]
+        numeric_values = [float(v) for v in values if isinstance(v, (int, float))]
+        if not numeric_values:
+            continue
+        aggregated[f"{key}_mean"] = statistics.mean(numeric_values)
+        aggregated[f"{key}_median"] = statistics.median(numeric_values)
+        aggregated[f"{key}_stdev"] = statistics.pstdev(numeric_values) if len(numeric_values) > 0 else 0.0
+    return aggregated
 
 
 def test():
@@ -623,6 +655,7 @@ def test():
     http_requests = []
     http_success = 0
     http_total = 0
+    runs = []
 
     for i in range(REPEATS):
         cap = f"{CAPTURE_FILE_BASE}_{TRAFFIC_PROFILE}_{i}.txt"
@@ -630,6 +663,12 @@ def test():
         print(f"[dpi_v1] Starting capture {i+1}/{REPEATS} -> {cap}")
         _start_capture_to(cap)
         time.sleep(1)
+
+        # BUGFIX (2026-08-14) : point de départ pour calculer le taux de
+        # succès HTTP PROPRE à cette répétition (http_success/http_total
+        # ci-dessous restent des compteurs cumulés sur tout le run, comme
+        # avant -- voir _aggregate_repeats() pour le rationale complet).
+        http_success_before, http_total_before = http_success, http_total
 
         benign_count = 2
         malicious_count = 1
@@ -683,6 +722,14 @@ def test():
         time.sleep(1)
         _stop_capture()
         print(f"[dpi_v1] Capture stopped {i+1}/{REPEATS}")
+
+        run_total = http_total - http_total_before
+        run_success = http_success - http_success_before
+        runs.append({
+            "http_success_rate": run_success / run_total if run_total else None,
+            "benign_count": benign_count,
+            "malicious_count": malicious_count,
+        })
 
     for cap in capture_files:
         try:
@@ -750,6 +797,7 @@ def test():
         "packet_loss_pct": _packet_loss_pct(pps_probe),  # standardized alias
         "test_duration_s": round(time.monotonic() - test_start, 3),
     }
+    results.update(_aggregate_repeats(runs))
     print("\n--- Résultats DPI ---")
     print(json.dumps(results, indent=2))
     return results

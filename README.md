@@ -35,7 +35,7 @@ Pour une procédure détaillée pas à pas (quelle commande sur quelle VM, confi
 
 ```bash
 cd scripts/user_space
-sudo SSH_USER=<username> python3 main_v1.py <SERVER_IP> <INTERFACE>
+python3 main_v1.py <SERVER_IP> <INTERFACE>
 ```
 
 - `SERVER_IP` : adresse IP du serveur de test.

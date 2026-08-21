@@ -85,9 +85,18 @@ RUN_ID = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 # open in pandas/Excel to compare runs/profiles over time. The per-run
 # JSON/CSV files stay as the detailed snapshot of a single run.
 MASTER_CSV = RESULTS_DIR / "master_results.csv"
+# BUGFIX (2026-08-14) : cette liste ne correspondait plus à celle de
+# main_xdp.py (il manquait "attach_mode", "interface", "repeats" et
+# "repeats_completed") alors que le commentaire de main_xdp.py exige
+# explicitement les deux strictement identiques. run_combined_mode()
+# calculait déjà repeats/repeats_completed/interface pour son export --
+# extrasaction="ignore" les faisait disparaître silencieusement à
+# l'écriture, sans erreur. Colonnes et ordre désormais identiques aux deux
+# scripts -- voir le même commentaire côté main_xdp.py.
 MASTER_FIELDNAMES = [
     "run_id", "timestamp", "script", "stack", "mode", "module", "target",
-    "traffic_profile", "concurrent_users", "status", "throughput_mbps",
+    "traffic_profile", "interface", "concurrent_users", "attach_mode",
+    "repeats", "repeats_completed", "status", "throughput_mbps",
     "ping_avg_ms", "ping_loss_pct", "packet_loss_pct", "pps",
     "cpu_softirq_pct", "cpu_context_switches", "ram_used_after_mb",
     "ram_used_delta_mb", "test_duration_s",
@@ -406,7 +415,7 @@ def _run_https_bypass_demo(server_ip: str, port: int):
     for sig, payload in DPI_SIGNATURES.items():
         proc = subprocess.run(
             ["curl", "-sk", "-o", "/dev/null", "-w", "%{http_code}", "-m", "3",
-             f"https://{server_ip}:{port}/?probe={payload}"],
+             f"https://{server_ip}:{port}/?probe={quote(payload)}"],
             capture_output=True, text=True,
         )
         requests_result.append({
@@ -438,6 +447,12 @@ def _fetch_iptables_hit_counts() -> dict:
     detections_by_signature = {name: 0 for name in DPI_SIGNATURES}
     res = subprocess.run(["sudo", "iptables-save", "-c"], capture_output=True, text=True)
     for line in res.stdout.splitlines():
+        # BUGFIX (2026-08-14) : les backends nf_tables d'iptables entourent
+        # de guillemets la valeur --string dans iptables-save (voir la note
+        # équivalente dans dpi_v1.py::_fetch_iptables_rule_hits()) -- sans
+        # ça, detections_by_signature restait à 0 pour LES 3 signatures sur
+        # un backend nf_tables, indépendamment de l'encodage union_select.
+        line = line.replace('"', '')
         # BUGFIX (2026-08-12): the DPI/HTTP DROP rules that actually fire
         # now live on OUTPUT too (see run_combined_mode()) -- INPUT-only
         # counting always undercounted (usually to 0) since the outbound
@@ -453,7 +468,10 @@ def _fetch_iptables_hit_counts() -> dict:
                 counts[key] += packets
         if "-j DROP" in line:
             for name, payload in DPI_SIGNATURES.items():
-                if f"--string {payload}" in line:
+                # BUGFIX (2026-08-14) : la règle installée par run_combined_mode()
+                # utilise désormais quote(sig) (voir sa note) -- chercher le
+                # payload brut ne retrouve plus jamais la ligne pour "union select".
+                if f"--string {quote(payload)}" in line:
                     detections_by_signature[name] += packets
     counts["DPI_HTTP_SIG_by_signature"] = detections_by_signature
     return counts
@@ -616,10 +634,21 @@ def _run_curl_dpi(payload: str = None) -> bool:
     """Mirrors dpi_v1.py's request generation: benign requests hit the bare
     URL, malicious requests embed the attack signature as a URL query
     param (?probe=...) -- matching the same iptables -m string DPI rules
-    used by the standalone dpi_v1.py test, so results are comparable."""
+    used by the standalone dpi_v1.py test, so results are comparable.
+
+    BUGFIX (2026-08-14) : payload passait tel quel dans la query string,
+    sans quote() -- contrairement à dpi_v1.py/main_xdp.py. Pour
+    "union select" (le seul des 3 payloads avec un espace), curl reçoit
+    un argument contenant un espace littéral au milieu de l'URL, que curl
+    refuse d'envoyer ("URL using bad/illegal format", code retour 3) --
+    c'est très probablement l'origine du "échoue à s'envoyer côté curl,
+    code retour 3" documenté dans README.md/etat_du_projet.md, mais ça ne
+    concernait que ce chemin combiné, pas dpi_v1.py/main_xdp.py (qui, eux,
+    envoient bien la requête mais ne détectaient pas la signature -- voir
+    leur propre correctif du même jour)."""
     url = f"http://{SERVER_IP}:{HTTP_PORT}/"
     if payload:
-        url += f"?probe={payload}"
+        url += f"?probe={quote(payload)}"
     try:
         proc = subprocess.run(
             ["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-m", "3", url],
@@ -710,16 +739,21 @@ def _get_local_ip(iface: str):
     return None
 
 
-_local_http_server_proc = None
+_local_listener_procs = {}  # port -> Popen, un serveur par port testé
 LOCAL_IP = None
 _USE_SSH_PEER = False
 
 
 def _ensure_local_http_server(port: int):
-    """Voir dpi_v1.py::_ensure_local_http_server pour le rationale complet."""
-    global _local_http_server_proc, LOCAL_IP
+    """Voir dpi_v1.py::_ensure_local_http_server pour le rationale. Idempotent
+    PAR PORT (dict port -> Popen), voir main_xdp.py/firewall_v1.py, même
+    correctif 2026-08-14 (un unique global valable pour un seul port à la
+    fois empêchait de faire tourner le service DPI sur HTTP_PORT ET le
+    service de test de port sur 23 en même temps)."""
+    global LOCAL_IP
     LOCAL_IP = _get_local_ip(INTERFACE)
-    if _local_http_server_proc is not None and _local_http_server_proc.poll() is None:
+    proc = _local_listener_procs.get(port)
+    if proc is not None and proc.poll() is None:
         return
     try:
         r = subprocess.run(["nc", "-z", "-w", "1", "127.0.0.1", str(port)], capture_output=True, timeout=5)
@@ -729,35 +763,66 @@ def _ensure_local_http_server(port: int):
     except (subprocess.TimeoutExpired, OSError):
         pass
     try:
-        _local_http_server_proc = subprocess.Popen(
+        _local_listener_procs[port] = subprocess.Popen(
             ["python3", "-m", "http.server", str(port)],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         time.sleep(1)
-        print(f"[main_v1] Serveur HTTP local démarré sur le port {port} (IP {LOCAL_IP}) "
-              f"pour le DPI du mode combiné déclenché depuis {SSH_HOST}.")
+        print(f"[main_v1] Service d'écoute local démarré sur le port {port} (IP {LOCAL_IP}) "
+              f"déclenché depuis {SSH_HOST}.")
     except OSError as e:
-        print(f"[main_v1] Impossible de démarrer le serveur HTTP local ({e}) -- le mode pair échouera.")
+        print(f"[main_v1] Impossible de démarrer le service d'écoute local sur le port {port} ({e}).")
 
 
 def _stop_local_http_server():
-    global _local_http_server_proc
-    if _local_http_server_proc is not None and _local_http_server_proc.poll() is None:
-        _local_http_server_proc.terminate()
-        try:
-            _local_http_server_proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            _local_http_server_proc.kill()
-    _local_http_server_proc = None
+    for proc in _local_listener_procs.values():
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    _local_listener_procs.clear()
 
 
 atexit.register(_stop_local_http_server)
 
 
+def _check_port_via_peer(port: int) -> bool:
+    """Voir firewall_v1.py::_check_port_via_peer pour le rationale complet
+    (BUGFIX 2026-08-14) : déclenche "nc -z" DEPUIS SSH_HOST VERS l'IP
+    locale de ce DUT, pour que la tentative de connexion traverse
+    réellement la chaîne INPUT testée, au lieu de sortir en OUTPUT."""
+    if not SSH_USER or not LOCAL_IP:
+        return False
+    remote_cmd = f"nc -z -w 2 {LOCAL_IP} {port}"
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new",
+           f"{SSH_USER}@{SSH_HOST}", remote_cmd]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return res.returncode == 0
+
+
 def run_combined_mode():
+    global _USE_SSH_PEER
     print("\n=== Mode combiné : firewall + DPI + rate limiter ===")
     _reset_network_state()
     interface = INTERFACE
+
+    if SSH_USER:
+        _ensure_local_http_server(HTTP_PORT)
+        _ensure_local_http_server(23)
+        _USE_SSH_PEER = LOCAL_IP is not None
+        if not _USE_SSH_PEER:
+            print(f"[main_v1] SSH_USER configuré mais IP locale introuvable sur {INTERFACE} -- "
+                  f"repli sur l'ancien test de ports (non fiable, voir BUGFIX 2026-08-14).")
+    else:
+        _USE_SSH_PEER = False
+        print("[main_v1] SSH_USER non configuré : port_80_allowed/port_23_blocked utilisent "
+              "\"nc -z SERVER_IP port\" depuis ce DUT (OUTPUT, jamais filtré par les règles INPUT "
+              "testées) -- ces deux métriques ne reflètent pas le pare-feu réel du DUT.")
 
     try:
         # Règles firewall + DPI : appliquées UNE FOIS, comme setup() dans
@@ -791,18 +856,22 @@ def run_combined_mode():
         # NOTE: DPI signature/DROP rules must be inserted BEFORE the generic
         # HTTP ACCEPT rule (iptables stops at the first match). Same attack
         # signatures as dpi_v1.py.
+        # BUGFIX (2026-08-14) : matche désormais quote(sig), la forme
+        # réellement envoyée par _run_curl_dpi() (voir sa note) -- "union
+        # select" (avec un espace) ne matchait jamais un paquet réel.
         for sig in ("malicious_payload_test", "sqlmap", "union select"):
+            wire_sig = quote(sig)
             _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT),
-                  "-m", "string", "--string", sig, "--algo", "bm", "--to", "256",
+                  "-m", "string", "--string", wire_sig, "--algo", "bm", "--to", "256",
                   "-j", "LOG", "--log-prefix", "DPI_HTTP_SIG: "])
             _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT),
-                  "-m", "string", "--string", sig, "--algo", "bm", "--to", "256",
+                  "-m", "string", "--string", wire_sig, "--algo", "bm", "--to", "256",
                   "-j", "DROP"])
             _run(["sudo", "iptables", "-A", "OUTPUT", "-p", "tcp", "--dport", str(HTTP_PORT),
-                  "-m", "string", "--string", sig, "--algo", "bm", "--to", "256",
+                  "-m", "string", "--string", wire_sig, "--algo", "bm", "--to", "256",
                   "-j", "LOG", "--log-prefix", "DPI_HTTP_SIG: "])
             _run(["sudo", "iptables", "-A", "OUTPUT", "-p", "tcp", "--dport", str(HTTP_PORT),
-                  "-m", "string", "--string", sig, "--algo", "bm", "--to", "256",
+                  "-m", "string", "--string", wire_sig, "--algo", "bm", "--to", "256",
                   "-j", "DROP"])
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT), "-j", "ACCEPT"])
         _run(["sudo", "iptables", "-A", "OUTPUT", "-p", "tcp", "--dport", str(HTTP_PORT), "-j", "ACCEPT"])
@@ -850,6 +919,8 @@ def run_combined_mode():
             m["ping_jitter_ms"] = ping_stats["rtt_mdev_ms"]
 
             def _check_port(port):
+                if _USE_SSH_PEER:
+                    return _check_port_via_peer(port)
                 r = subprocess.run(["nc", "-z", "-v", "-w", "2", SERVER_IP, str(port)], capture_output=True, text=True)
                 return r.returncode == 0
 
@@ -857,6 +928,7 @@ def run_combined_mode():
             m["port_80_allowed"] = all(allowed_results) if allowed_results else False
             blocked_results = _run_concurrent(_check_port, [(23,) for _ in range(fw_params["port_attempts"])], CONCURRENT_USERS)
             m["port_23_blocked"] = not any(blocked_results) if blocked_results else True
+            m["port_check_via_ssh_peer"] = _USE_SSH_PEER
 
             # pps flood : une seule fois, à la dernière répétition, comme
             # firewall_v1.py / main_xdp.py -- pas à chaque répétition, pour
@@ -1018,7 +1090,11 @@ def run_combined_mode():
             "module": "combined",
             "target": report["target"],
             "traffic_profile": report["traffic_profile"],
+            "interface": report["interface"],
             "concurrent_users": report["concurrent_users"],
+            "attach_mode": None,
+            "repeats": report["repeats"],
+            "repeats_completed": report["repeats_completed"],
             "status": "ok",
             "throughput_mbps": aggregated_metrics.get("throughput_mbps_mean"),
             "ping_avg_ms": aggregated_metrics.get("ping_latency_ms_mean"),
@@ -1171,7 +1247,11 @@ if __name__ == "__main__":
                 "module": module,
                 "target": data.get("target", SERVER_IP) if isinstance(data, dict) else SERVER_IP,
                 "traffic_profile": TRAFFIC_PROFILE,
+                "interface": data.get("interface", INTERFACE) if isinstance(data, dict) else INTERFACE,
                 "concurrent_users": data.get("concurrent_users") if isinstance(data, dict) else None,
+                "attach_mode": None,
+                "repeats": data.get("repeats") if isinstance(data, dict) else None,
+                "repeats_completed": extra.get("repeats_completed"),
                 "status": data.get("status", "ok") if isinstance(data, dict) else "failed",
                 "throughput_mbps": extra.get("throughput_mbps"),
                 "ping_avg_ms": extra.get("ping_avg_ms") or extra.get("ping_latency_ms"),
