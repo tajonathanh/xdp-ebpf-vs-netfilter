@@ -701,25 +701,36 @@ def test():
         rules = subprocess.run(["sudo", "iptables", "-S", "INPUT"], capture_output=True, text=True)
         stateful_rules.append(rules.stdout.strip().splitlines()[:10])
 
+        # BUGFIX (2026-08-22) : throughput/pps/packet_loss_pct n'étaient
+        # mesurés qu'UNE FOIS, après la boucle REPEATS -- un point de
+        # mesure unique sans aucune marge d'erreur. Confirmé sur 3 campagnes
+        # distinctes : cette sonde ponctuelle a échoué (pps/packet_loss_pct
+        # = null) sur firewall/saturated puis firewall/malicious, sur les
+        # deux stacks, alors que rate_limiter/combined (qui mesurent à
+        # CHAQUE répétition, comme ci-dessous) n'ont jamais ce problème.
+        # Alignement sur ce même schéma : mesuré à chaque répétition,
+        # accumulé dans `runs` (moyenne/médiane/écart-type via
+        # _aggregate_repeats), tout en gardant les scalaires de premier
+        # niveau = dernière répétition, comme rate_limiter_v1.py le fait
+        # déjà pour throughput_mbps/pps/packet_loss_pct.
+        print(f"\n--- Débit iperf TCP (port autorisé, run {i+1}/{REPEATS}) ---")
+        iperf_tcp = _run_iperf_tcp_probe(SERVER_IP, IPERF_PORT, duration=3)
+        print(f"\n--- Sondage pps iperf UDP (port autorisé, run {i+1}/{REPEATS}) ---")
+        pps_probe = _run_pps_probe(SERVER_IP, IPERF_PORT, duration=3)
+
         runs.append({
             "ping_avg_ms": ping_stats["rtt_avg_ms"],
             "ping_loss_pct": ping_stats["packet_loss_pct"],
             "ping_jitter_ms": ping_stats["rtt_mdev_ms"],
             "port_80_allowed": allowed_ok,
             "port_23_blocked": blocked_ok,
+            "throughput_mbps": iperf_tcp.get("mbps"),
+            "pps": pps_probe.get("pps"),
+            "packet_loss_pct": _packet_loss_pct(pps_probe),
         })
 
     print("\n--- Flood pps sur port bloqué (23) ---")
     pps_flood = _run_pps_flood(SERVER_IP, 23, duration=3)
-
-    # Standardized throughput/pps/packet-loss probes (iperf TCP then UDP),
-    # against the allowed iperf port -- same tool/parsing as
-    # rate_limiter_v1.py, run once per launch (like pps_flood above) so
-    # every module now reports the same shared metric set.
-    print("\n--- Débit iperf TCP (port autorisé) ---")
-    iperf_tcp = _run_iperf_tcp_probe(SERVER_IP, IPERF_PORT, duration=3)
-    print("\n--- Sondage pps iperf UDP (port autorisé) ---")
-    pps_probe = _run_pps_probe(SERVER_IP, IPERF_PORT, duration=3)
 
     avg_ping = sum(ping_latencies) / len(ping_latencies) if ping_latencies else None
     packet_loss = [s["packet_loss_pct"] for s in ping_stats_list if s["packet_loss_pct"] is not None]

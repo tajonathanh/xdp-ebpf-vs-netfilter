@@ -723,12 +723,26 @@ def test():
         _stop_capture()
         print(f"[dpi_v1] Capture stopped {i+1}/{REPEATS}")
 
+        # BUGFIX (2026-08-22) : throughput/pps/packet_loss_pct n'étaient
+        # mesurés qu'UNE FOIS, après la boucle REPEATS -- voir le rationale
+        # complet dans firewall_v1.py (même correctif). Déplacé ici, à
+        # chaque répétition, avec les scalaires de premier niveau qui
+        # restent égaux à la dernière répétition (même convention que
+        # rate_limiter_v1.py).
+        print(f"\n--- Débit iperf TCP (hors chemin HTTP inspecté, run {i+1}/{REPEATS}) ---")
+        iperf_tcp = _run_iperf_tcp_probe(SERVER_IP, IPERF_PORT, duration=3)
+        print(f"\n--- Sondage pps iperf UDP (hors chemin HTTP inspecté, run {i+1}/{REPEATS}) ---")
+        pps_probe = _run_pps_probe(SERVER_IP, IPERF_PORT, duration=3)
+
         run_total = http_total - http_total_before
         run_success = http_success - http_success_before
         runs.append({
             "http_success_rate": run_success / run_total if run_total else None,
             "benign_count": benign_count,
             "malicious_count": malicious_count,
+            "throughput_mbps": iperf_tcp.get("mbps"),
+            "pps": pps_probe.get("pps"),
+            "packet_loss_pct": _packet_loss_pct(pps_probe),
         })
 
     for cap in capture_files:
@@ -762,15 +776,6 @@ def test():
     matching_lines = [line for line in dmesg_lines if "[DPI:" in line or "DPI_HTTP_SIG" in line][-50:]
     kernel_log_count = len(matching_lines)
     detections = {sig: (detections_acc[sig] > 0) for sig in SIGNATURES}
-
-    # Standardized throughput/pps/packet-loss probes (iperf TCP then UDP),
-    # against the allowed iperf port -- same tool/parsing as
-    # rate_limiter_v1.py / firewall_v1.py, run once per launch so every
-    # module reports the same shared metric set.
-    print("\n--- Débit iperf TCP (hors chemin HTTP inspecté) ---")
-    iperf_tcp = _run_iperf_tcp_probe(SERVER_IP, IPERF_PORT, duration=3)
-    print("\n--- Sondage pps iperf UDP (hors chemin HTTP inspecté) ---")
-    pps_probe = _run_pps_probe(SERVER_IP, IPERF_PORT, duration=3)
 
     results = {
         "stack": STACK,

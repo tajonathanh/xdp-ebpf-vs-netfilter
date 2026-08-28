@@ -1164,23 +1164,23 @@ def execute_traffic_plan(profile, module_name, loader=None, repeat_index=0, tota
             metrics["pps_flood_pps"] = pps_flood["pps"]
             metrics["pps_flood_packets"] = pps_flood["packets"]
 
-        # Sondes standardisées débit/pps/perte (iperf TCP puis UDP), une
-        # seule fois par lancement — même cadence que pps_flood ci-dessus
-        # et exactement le même comportement que firewall_v1.py côté
-        # netfilter/tc (voir _run_iperf_tcp_probe / _run_pps_probe dans
-        # firewall_v1.py), pour que "throughput, PPS, packet loss" restent
-        # des métriques partagées par tous les modules, pas seulement
-        # rate_limiter.
-        if repeat_index == total_repeats - 1:
-            print("[Trafic] Sonde débit iperf TCP (port autorisé)...")
-            iperf_tcp = _run_iperf_client(duration=3)
-            metrics["throughput_mbps"] = iperf_tcp.get("mbps")
-            print("[Trafic] Sonde pps iperf UDP (port autorisé)...")
-            fw_pps_probe = _run_pps_probe(SERVER_IP, IPERF_PORT, duration=3)
-            metrics["pps"] = fw_pps_probe.get("pps")
-            packets = fw_pps_probe.get("packets")
-            lost = fw_pps_probe.get("lost_packets")
-            metrics["packet_loss_pct"] = (lost / (packets + lost) * 100) if packets and lost is not None and (packets + lost) else None
+        # BUGFIX (2026-08-22) : cette sonde ne se mesurait qu'UNE FOIS, à la
+        # dernière répétition -- un point de mesure unique sans marge
+        # d'erreur. Confirmé sur plusieurs campagnes : cette sonde ponctuelle
+        # a échoué (pps/packet_loss_pct = null) sur firewall/saturated puis
+        # firewall/malicious, sur les deux stacks, alors que rate_limiter
+        # (qui mesure à CHAQUE répétition) n'a jamais ce problème. Alignée
+        # sur ce même schéma, comme le firewall_v1.py qui accompagne ce
+        # correctif (même date).
+        print(f"[Trafic] Sonde débit iperf TCP (port autorisé, run {repeat_index + 1}/{total_repeats})...")
+        iperf_tcp = _run_iperf_client(duration=3)
+        metrics["throughput_mbps"] = iperf_tcp.get("mbps")
+        print(f"[Trafic] Sonde pps iperf UDP (port autorisé, run {repeat_index + 1}/{total_repeats})...")
+        fw_pps_probe = _run_pps_probe(SERVER_IP, IPERF_PORT, duration=3)
+        metrics["pps"] = fw_pps_probe.get("pps")
+        packets = fw_pps_probe.get("packets")
+        lost = fw_pps_probe.get("lost_packets")
+        metrics["packet_loss_pct"] = (lost / (packets + lost) * 100) if packets and lost is not None and (packets + lost) else None
 
     if module_name in ["dpi", "sequential", "combined"]:
         params = _dpi_test_params(profile)
@@ -1228,15 +1228,16 @@ def execute_traffic_plan(profile, module_name, loader=None, repeat_index=0, tota
             print(f"[!] Sonde HTTP/DPI échouée ({e}).")
             metrics["http_success_rate"] = 0.0
 
-        # Mêmes sondes standardisées débit/pps/perte que le bloc firewall
-        # ci-dessus et que dpi_v1.py côté netfilter/tc (voir
-        # _run_iperf_tcp_probe / _run_pps_probe dans dpi_v1.py) — une seule
-        # fois par lancement, hors du chemin HTTP inspecté par la DPI.
-        if repeat_index == total_repeats - 1 and "throughput_mbps" not in metrics:
-            print("[Trafic] Sonde débit iperf TCP (hors chemin HTTP inspecté)...")
+        # BUGFIX (2026-08-22) : même correctif que le bloc firewall ci-dessus
+        # -- mesuré à chaque répétition plutôt qu'une seule fois à la
+        # dernière. Le garde "throughput_mbps" not in metrics reste
+        # nécessaire en mode combiné/séquentiel : si le bloc firewall a déjà
+        # mesuré cette répétition, on ne mesure pas deux fois.
+        if "throughput_mbps" not in metrics:
+            print(f"[Trafic] Sonde débit iperf TCP (hors chemin HTTP inspecté, run {repeat_index + 1}/{total_repeats})...")
             dpi_iperf_tcp = _run_iperf_client(duration=3)
             metrics["throughput_mbps"] = dpi_iperf_tcp.get("mbps")
-            print("[Trafic] Sonde pps iperf UDP (hors chemin HTTP inspecté)...")
+            print(f"[Trafic] Sonde pps iperf UDP (hors chemin HTTP inspecté, run {repeat_index + 1}/{total_repeats})...")
             dpi_pps_probe = _run_pps_probe(SERVER_IP, IPERF_PORT, duration=3)
             metrics["pps"] = dpi_pps_probe.get("pps")
             packets = dpi_pps_probe.get("packets")
