@@ -44,14 +44,6 @@ def _get_profile():
 SERVER_IP = _get_server_ip()
 IPERF_PORT = int(os.environ.get("IPERF_PORT", "5201"))
 INTERFACE = _get_interface()
-# Number of independent, simultaneous iperf3 client processes launched
-# against the same server:port. This is deliberately separate from
-# iperf3's own "-P" parallel-streams flag: "-P" opens multiple TCP streams
-# within a SINGLE client process/test, whereas this launches genuinely
-# independent client processes, closer to "N real users sharing the same
-# limited link at once". Requires the remote `iperf3 -s` to be started
-# WITHOUT the `-1`/`--one-off` flag so it can accept concurrent clients
-# (see parameters.md).
 CONCURRENT_USERS = int(os.environ.get("CONCURRENT_USERS", "1"))
 TRAFFIC_PROFILE = _get_profile()
 REPEATS = int(os.environ.get("REPEATS", "3"))
@@ -130,13 +122,6 @@ def _ram_deltas(before: dict, after: dict) -> dict:
 
 
 def _run_warmup(server_ip: str, port: int, duration: int = 2):
-    """Warm-up pass, discarded from the measured results: short ping burst
-    + short iperf3 TCP burst against the same target/port used for the
-    real measurements below. Populates ARP/neighbor cache and conntrack
-    and lets CPU frequency scaling settle, so the first measured
-    repetition isn't penalized relative to later ones. Run identically
-    (same target/port/duration) on the XDP/eBPF side (main_xdp.py) so
-    warm-up itself is never a source of asymmetry between the two stacks."""
     print(f"\n--- Warm-up ({duration}s, résultats ignorés) ---")
     try:
         subprocess.run(["ping", "-c", "2", "-W", "2", server_ip], capture_output=True, timeout=10)
@@ -152,13 +137,6 @@ def _run_warmup(server_ip: str, port: int, duration: int = 2):
 
 
 def _run_pps_probe(server_ip: str, port: int, duration: int = 3, packet_len: int = 64):
-    """Small-packet UDP burst to measure achieved packets/second under the
-    current tc rate limit. Throughput tests (iperf3 TCP, larger segments)
-    rarely stress the RX path enough to reveal a netfilter/tc vs XDP/eBPF
-    gap; a high-pps small-packet flow is the scenario where that gap
-    actually shows up, so this is tracked as a distinct metric from
-    before/after_limit_mbps rather than folded into it.
-    """
     if not shutil.which("iperf3"):
         return {"packets": None, "pps": None, "error": "iperf3_not_available"}
     proc = subprocess.run(
@@ -182,12 +160,6 @@ def _run_pps_probe(server_ip: str, port: int, duration: int = 3, packet_len: int
 
 
 def _run_concurrent_clients(server_ip: str, port: int, duration: int, n_clients: int):
-    """Launch n_clients independent iperf3 client processes at the same
-    time against the same rate-limited link, to see how bandwidth is
-    actually shared between simultaneous real users -- a single client
-    with "-P streams" cannot show this, since all its streams originate
-    from one process/socket set.
-    """
     if n_clients <= 1:
         return None
 
@@ -259,8 +231,6 @@ def _capture_environment() -> dict:
 
 
 def clean_previous_results():
-    # Same rationale as firewall_v1.py: RESULTS_FILE is a per-run snapshot
-    # (safe to clear), CSV_FILE is append-only history (never delete it here).
     if RESULTS_FILE.exists():
         RESULTS_FILE.unlink()
     print("[rate_limiter_v1] Ancien snapshot JSON supprimé (l'historique CSV est conservé)")
@@ -269,31 +239,10 @@ def clean_previous_results():
 def get_interface():
     return INTERFACE
 
-
-# Nom du device ifb utilisé pour pouvoir appliquer un qdisc classique
-# (htb) sur de l'ingress. Un qdisc "root" ne s'applique nativement qu'à
-# l'egress ; ifb + une redirection "mirred egress redirect" est la façon
-# standard de shaper de l'ingress avec tc. Voir le commentaire dans
-# _setup_ifb() ci-dessous pour le rationale complet.
 IFB_DEV = os.environ.get("IFB_DEV", "ifb0")
 
 
 def _setup_ifb():
-    """Crée (si besoin) et active le device ifb utilisé pour rediriger
-    l'ingress de INTERFACE vers un qdisc classique (htb) attaché en tant
-    que root sur ce device ifb.
-
-    ALIGNEMENT AVEC XDP : le programme XDP du rate limiter (rate_limiter.c)
-    n'agit que sur l'ingress (SEC("xdp") est toujours accroché en entrée),
-    et main_xdp.py utilise iperf3 -R pour que le trafic mesuré arrive bien
-    en ingress sur la machine testée. Avant ce correctif, ce script
-    limitait au contraire l'EGRESS (qdisc "root" classique + iperf3 sans
-    -R, donc trafic sortant) : les deux stacks ne bridaient donc pas le
-    même sens de trafic, rendant packet_loss_pct / throughput_mbps non
-    comparables entre les deux CSV. Voir aussi test() plus bas (ajout de
-    -R sur tous les appels iperf3) qui doit être changé en même temps que
-    cette fonction.
-    """
     _run(["sudo", "modprobe", "ifb", "numifbs=1"], critical=False)
     # "ip link add" échoue (non-critique) si ifb0 existe déjà d'un run
     # précédent -- c'est attendu et sans conséquence.
@@ -317,39 +266,19 @@ def get_profile_settings(profile: str) -> dict:
 def setup(iface):
     profile_settings = get_profile_settings(TRAFFIC_PROFILE)
     _setup_ifb()
-
-    # Non-critical: deleting a qdisc that doesn't exist yet is expected on
-    # a fresh run and must not stop the script.
     _run(["sudo", "tc", "qdisc", "del", "dev", iface, "ingress"], critical=False)
     _run(["sudo", "tc", "qdisc", "del", "dev", IFB_DEV, "root"], critical=False)
-
-    # 1) Intercepte l'ingress de iface et redirige une copie vers ifb0,
-    #    où elle devient de l'"egress" du point de vue de ifb0 -- c'est ce
-    #    qui permet d'appliquer un qdisc classique (htb) dessus, alors
-    #    qu'un qdisc "root" seul ne peut jamais shaper que de l'egress.
     _run(["sudo", "tc", "qdisc", "add", "dev", iface, "ingress"])
     _run([
         "sudo", "tc", "filter", "add", "dev", iface, "parent", "ffff:", "protocol", "ip",
         "u32", "match", "u32", "0", "0",
         "action", "mirred", "egress", "redirect", "dev", IFB_DEV,
     ])
-
-    # 2) htb classique sur ifb0, identique dans l'esprit à l'ancien setup
-    #    (même rate/burst par profil), simplement déplacé sur le device ifb.
     _run(["sudo", "tc", "qdisc", "add", "dev", IFB_DEV, "root", "handle", "1:", "htb", "default", "30"])
     _run([
         "sudo", "tc", "class", "add", "dev", IFB_DEV, "parent", "1:", "classid", "1:1", "htb",
         "rate", profile_settings["rate"], "ceil", profile_settings["rate"], "burst", profile_settings["burst"], "cburst", profile_settings["burst"]
     ])
-
-    # 3) Filtre sur sport OU dport == IPERF_PORT (deux règles), et pas
-    #    seulement dport comme avant : avec iperf3 -R (voir test()), les
-    #    données mesurées entrent avec sport == IPERF_PORT (c'est le
-    #    serveur, port 5201, qui les envoie) et dport == port éphémère
-    #    côté client. Ne filtrer que sur dport aurait laissé passer tout
-    #    le trafic de mesure hors classe 1:1, donc non limité -- symétrie
-    #    volontaire avec xdp_rate_limiter() dans rate_limiter.c, qui fait
-    #    exactement ce dport != wport && sport != wport OR.
     _run([
         "sudo", "tc", "filter", "add", "dev", IFB_DEV, "protocol", "ip", "parent", "1:0", "prio", "1", "u32",
         "match", "ip", "sport", str(IPERF_PORT), "0xffff", "flowid", "1:1"
@@ -380,8 +309,6 @@ def _parse_iperf_json(output: str):
 
 
 def _aggregate_repeats(runs):
-    """Voir firewall_v1.py::_aggregate_repeats pour le rationale complet
-    (BUGFIX 2026-08-14, copie conforme de main_xdp.py::_aggregate_repeats)."""
     if not runs:
         return {"repeats_completed": 0, "runs": []}
     keys = set()
@@ -471,9 +398,6 @@ def test(iface):
 
     before_bitrate = sum(before_list) / len(before_list) if before_list else None
     after_bitrate = sum(after_list) / len(after_list) if after_list else None
-    # Standardized packet-loss/pps metrics (shared across all modules on
-    # both stacks): derived from the UDP pps probe, taken while the limit
-    # is still active, same as the "after" throughput measurement.
     packet_loss_pct = None
     if pps_probe.get("packets") and pps_probe.get("lost_packets") is not None:
         total_sent = pps_probe["packets"] + pps_probe["lost_packets"]
@@ -507,20 +431,12 @@ def test(iface):
 
 
 def cleanup(iface):
-    # "root" gardé pour compatibilité si un ancien run (pré-ifb) a laissé
-    # un qdisc root en place sur iface ; sans effet sinon (non-critique).
     _run(["sudo", "tc", "qdisc", "del", "dev", iface, "root"], critical=False)
     _run(["sudo", "tc", "qdisc", "del", "dev", iface, "ingress"], critical=False)
     _run(["sudo", "tc", "qdisc", "del", "dev", IFB_DEV, "root"], critical=False)
     _teardown_ifb()
     print(f"[rate_limiter_v1] Nettoyage OK sur {iface} (+ {IFB_DEV})")
 
-
-# ==========================================
-# NETTOYAGE GARANTI : Ctrl+C, SIGTERM, ou toute
-# sortie inattendue ne doivent jamais laisser le
-# qdisc de limitation de débit en place.
-# ==========================================
 _cleanup_done = False
 _iface_for_cleanup = None  # renseigné dans __main__ dès que l'interface est connue
 

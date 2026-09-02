@@ -31,13 +31,6 @@ def _get_server_ip():
 
 
 def _get_interface():
-    """BUGFIX : dpi_v1.py ne suit pas d'interface réseau pour son propre
-    fonctionnement (DPI par iptables, indépendante de l'interface), mais le
-    schéma CSV commun aux 4 modules (voir parameters.md) inclut une colonne
-    'interface' -- et le bloc __main__ plus bas lisait déjà results["interface"]
-    sans que cette clé n'existe jamais dans results, ce qui faisait planter
-    le script (KeyError) juste avant l'écriture du CSV. On l'ajoute donc ici,
-    par cohérence avec firewall_v1.py / rate_limiter_v1.py / main_v1.py."""
     if len(sys.argv) > 2:
         return sys.argv[2]
     return os.environ.get("INTERFACE", "enp0s8")
@@ -364,35 +357,11 @@ def clean_previous_results():
 
 
 def setup():
-    # BUGFIX (2026-08-12): les regles DPI n'etaient appliquees qu'a
-    # INPUT. Or curl tourne localement sur cette machine et envoie ses
-    # requetes (payload dans l'URL) EN SORTANT vers SERVER_IP -- ce
-    # trafic traverse OUTPUT, jamais INPUT. INPUT ne voit que la
-    # reponse HTTP renvoyee par SERVER_IP, qui ne contient jamais la
-    # signature. Consequence : la regle DROP ne matchait jamais,
-    # iptables_hits restait a 0, et chaque requete malveillante
-    # recevait quand meme un 200 -- alors que la capture tcpdump
-    # (-i any, qui voit les deux sens) rapportait correctement la
-    # signature comme "detectee". On reproduit les memes regles sur
-    # OUTPUT (toujours limitees a --dport HTTP_PORT) pour que le DPI
-    # bloque reellement ce qu'il est cense bloquer.
     _run(["sudo", "iptables", "-F", "INPUT"])
     _run(["sudo", "iptables", "-F", "OUTPUT"])
     _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT), "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
     _run(["sudo", "iptables", "-A", "OUTPUT", "-p", "tcp", "--sport", str(HTTP_PORT), "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
     for sig, payload in SIGNATURES.items():
-        # BUGFIX (2026-08-14) : le payload est envoyé dans la query string
-        # via quote(payload) (voir _malicious_request plus bas), qui encode
-        # les caractères spéciaux -- l'espace de "union select" devient
-        # "%20" sur le fil. `-m string` compare des octets BRUTS du
-        # paquet : matcher "payload" tel quel ne trouvait donc jamais
-        # "union select" (avec un vrai espace), qui n'apparaît jamais sur
-        # le réseau. "malicious_payload_test"/"sqlmap" n'ont aucun
-        # caractère à encoder, donc quote() ne les change pas -- seul
-        # "union_select" était concerné, avec 0 détection dans tous les
-        # runs. On matche désormais la même forme encodée que celle
-        # réellement envoyée, pour les 3 signatures indifféremment (no-op
-        # pour les deux qui n'ont rien à encoder).
         wire_payload = quote(payload)
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT),
               "-m", "string", "--string", wire_payload, "--algo", "bm", "--to", "256",
@@ -503,14 +472,6 @@ atexit.register(_stop_local_http_server)
 
 
 def _run_curl_latency_via_peer(path_and_query: str, sig: str = None):
-    """Équivalent de _run_curl_latency(), même format de retour (dict
-    time_total_s/http_code/returncode/stderr), MAIS déclenché DEPUIS
-    SSH_HOST (par défaut SERVER_IP) VERS l'IP locale de ce DUT sur
-    INTERFACE, via SSH -- pour que la charge utile malveillante arrive en
-    ingress sur ce DUT, symétrique de _run_curl_via_peer() dans
-    main_xdp.py. Nécessite SSH_USER renseigné, un accès SSH sans mot de
-    passe DUT -> SSH_HOST déjà en place, et _ensure_local_http_server()
-    déjà appelée (voir test())."""
     if not SSH_USER or not LOCAL_IP:
         return {"time_total_s": None, "http_code": None, "returncode": 1,
                 "stderr": "ssh_peer_unavailable (SSH_USER ou LOCAL_IP manquant)"}
@@ -540,10 +501,6 @@ def _run_curl_latency_via_peer(path_and_query: str, sig: str = None):
 
 
 def _dpi_request(path_and_query: str, sig: str = None):
-    """Point d'entrée unique utilisé par _benign_request/_malicious_request
-    dans test() : bascule vers le mode pair (SSH_HOST -> ce DUT, ingress)
-    si disponible, sinon repli sur le mode local historique (ce DUT ->
-    SERVER_IP, egress) -- voir _USE_SSH_PEER, résolu en tête de test()."""
     if _USE_SSH_PEER:
         return _run_curl_latency_via_peer(path_and_query, sig=sig)
     return _run_curl_latency(f"http://{SERVER_IP}:{HTTP_PORT}{path_and_query}", sig=sig)
@@ -572,29 +529,13 @@ def _run_curl_latency(url: str, sig: str = None):
 
 
 def _fetch_iptables_rule_hits():
-    # NOTE: `iptables-save -c` prefixes counters as "[pkts:bytes]" at the
-    # start of the line, it does NOT use an inline "-c pkts bytes" option
-    # like `iptables -S -c` does. The previous regex targeted the wrong
-    # format and always returned 0.
     try:
         res = subprocess.run(["sudo", "iptables-save", "-c"], capture_output=True, text=True, check=True)
     except subprocess.CalledProcessError:
         return {sig: None for sig in SIGNATURES}
     hits = {sig: 0 for sig in SIGNATURES}
     for line in res.stdout.splitlines():
-        # BUGFIX (2026-08-14) : les backends nf_tables d'iptables (voir
-        # extra_metrics["environment"]["iptables_version"], ex: "iptables
-        # v1.8.11 (nf_tables)") entourent la valeur de guillemets dans
-        # `iptables-save` ("--string \"malicious_payload_test\""), contrairement
-        # au backend legacy ("--string malicious_payload_test" sans
-        # guillemets). La comparaison ne tenait compte que de la forme sans
-        # guillemets -- hits restait à 0 pour LES 3 signatures sur un
-        # backend nf_tables, quel que soit leur encodage (pas seulement
-        # union_select). On retire les guillemets de la ligne avant de
-        # comparer, ce qui reste un no-op sur le format legacy.
         line_unquoted = line.replace('"', '')
-        # BUGFIX (2026-08-12): les regles DROP qui bloquent reellement
-        # le trafic vivent maintenant aussi sur OUTPUT (voir setup()).
         if "-A INPUT" not in line_unquoted and "-A OUTPUT" not in line_unquoted:
             continue
         counter_match = re.match(r"\[(\d+):(\d+)\]", line_unquoted.strip())
@@ -602,19 +543,12 @@ def _fetch_iptables_rule_hits():
             continue
         packets = int(counter_match.group(1))
         for sig, payload in SIGNATURES.items():
-            # BUGFIX (2026-08-14) : setup() installe désormais les règles
-            # avec quote(payload) (voir sa note) -- il faut chercher la
-            # même forme ici, sinon la règle "union_select" (désormais
-            # "--string union%20select" dans iptables-save) ne matche
-            # plus jamais cette recherche sur le "payload" brut.
             if f"--string {quote(payload)}" in line_unquoted and "-j DROP" in line_unquoted:
                 hits[sig] += packets
     return hits
 
 
 def _aggregate_repeats(runs):
-    """Voir firewall_v1.py::_aggregate_repeats pour le rationale complet
-    (BUGFIX 2026-08-14, copie conforme de main_xdp.py::_aggregate_repeats)."""
     if not runs:
         return {"repeats_completed": 0, "runs": []}
     keys = set()
@@ -663,11 +597,6 @@ def test():
         print(f"[dpi_v1] Starting capture {i+1}/{REPEATS} -> {cap}")
         _start_capture_to(cap)
         time.sleep(1)
-
-        # BUGFIX (2026-08-14) : point de départ pour calculer le taux de
-        # succès HTTP PROPRE à cette répétition (http_success/http_total
-        # ci-dessous restent des compteurs cumulés sur tout le run, comme
-        # avant -- voir _aggregate_repeats() pour le rationale complet).
         http_success_before, http_total_before = http_success, http_total
 
         benign_count = 2
@@ -681,12 +610,6 @@ def test():
 
         print(f"\n--- Trafic légitime ({CONCURRENT_USERS} client(s) simultané(s)) ---")
 
-        # NOTE: fixed delay, deliberately NOT randomized. This traffic is
-        # meant to be replayed identically against every packet-filtering
-        # stack under comparison (netfilter/tc today, XDP/eBPF later); the
-        # only variable that should change between those runs is the stack
-        # itself, not the stimulus. Concurrency (CONCURRENT_USERS) is an
-        # explicit, controlled independent variable set per run instead.
         def _benign_request():
             time.sleep(0.2)
             return _dpi_request("/")
@@ -722,13 +645,6 @@ def test():
         time.sleep(1)
         _stop_capture()
         print(f"[dpi_v1] Capture stopped {i+1}/{REPEATS}")
-
-        # BUGFIX (2026-08-22) : throughput/pps/packet_loss_pct n'étaient
-        # mesurés qu'UNE FOIS, après la boucle REPEATS -- voir le rationale
-        # complet dans firewall_v1.py (même correctif). Déplacé ici, à
-        # chaque répétition, avec les scalaires de premier niveau qui
-        # restent égaux à la dernière répétition (même convention que
-        # rate_limiter_v1.py).
         print(f"\n--- Débit iperf TCP (hors chemin HTTP inspecté, run {i+1}/{REPEATS}) ---")
         iperf_tcp = _run_iperf_tcp_probe(SERVER_IP, IPERF_PORT, duration=3)
         print(f"\n--- Sondage pps iperf UDP (hors chemin HTTP inspecté, run {i+1}/{REPEATS}) ---")
@@ -750,12 +666,6 @@ def test():
             with open(cap) as f:
                 content = f.read()
             for sig, payload in SIGNATURES.items():
-                # BUGFIX (2026-08-14) : le payload transite dans l'URL via
-                # quote(payload) (voir _malicious_request) -- même raison
-                # que dans setup()/_fetch_iptables_rule_hits() : chercher
-                # la forme brute ne trouve jamais "union select" (avec un
-                # vrai espace) dans une capture qui ne contient jamais que
-                # "union%20select" sur le fil.
                 if quote(payload) in content:
                     detections_acc[sig] += 1
         except FileNotFoundError:
@@ -763,11 +673,6 @@ def test():
 
     iptables_hits = _fetch_iptables_rule_hits()
     https_bypass_demo = _run_https_bypass_demo(SERVER_IP, HTTPS_PORT)
-    # NOTE: avoid shell=True with a piped shell string ("dmesg | grep ...").
-    # Even though no untrusted input reaches this command today, building
-    # commands as shell strings is a bad habit to carry forward; running
-    # dmesg directly and filtering the output in Python is just as simple
-    # and removes the shell-injection surface entirely.
     try:
         dmesg = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=10)
         dmesg_lines = dmesg.stdout.splitlines()
@@ -809,20 +714,10 @@ def test():
 
 
 def cleanup():
-    # BUGFIX (2026-08-12): setup() ecrit desormais aussi sur OUTPUT --
-    # a nettoyer ici aussi, sinon une regle DROP residuelle bloquerait
-    # silencieusement tout futur trafic HTTP sortant contenant une de
-    # ces sous-chaines, bien apres la fin de ce test.
     _run(["sudo", "iptables", "-F", "INPUT"], critical=False)
     _run(["sudo", "iptables", "-F", "OUTPUT"], critical=False)
     print("[dpi_v1] Nettoyage OK")
 
-
-# ==========================================
-# NETTOYAGE GARANTI : Ctrl+C, SIGTERM, ou toute
-# sortie inattendue ne doivent jamais laisser les
-# règles iptables de la DPI en place.
-# ==========================================
 _cleanup_done = False
 
 

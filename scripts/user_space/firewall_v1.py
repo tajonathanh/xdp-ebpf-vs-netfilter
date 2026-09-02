@@ -10,16 +10,8 @@ import atexit
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-# Identifies which packet-filtering implementation produced these results.
-# Keep this constant in sync across firewall_v1 / dpi_v1 / rate_limiter_v1 /
-# main_v1: this current stack is netfilter (iptables) + tc (HTB), evaluated
-# late in the network stack (after sk_buff allocation, full IP stack
-# traversal, sequential rule-chain evaluation). A future XDP/eBPF stack
-# should report "stack": "xdp_ebpf" using the SAME result schema, so a
-# comparison script can group/diff runs purely on this field.
 STACK = "netfilter_tc"
-
-
+    
 def _get_server_ip():
     if len(sys.argv) > 1:
         return sys.argv[1]
@@ -48,33 +40,11 @@ def _get_profile():
 SERVER_IP = _get_server_ip()
 INTERFACE = _get_interface()
 TRAFFIC_PROFILE = _get_profile()
-# IPERF_PORT/HTTP_PORT: same env vars, same defaults as rate_limiter_v1.py /
-# dpi_v1.py / main_v1.py / main_xdp.py. firewall_v1.py did not previously
-# run any throughput/pps probe of its own -- added below (see
-# _run_iperf_tcp_probe / _run_pps_probe) so "throughput, PPS, packet loss"
-# are standardized, shared metrics across every module, not just
-# rate_limiter, on both stacks (see parameters.md).
 IPERF_PORT = int(os.environ.get("IPERF_PORT", "5201"))
 HTTP_PORT = int(os.environ.get("HTTP_PORT", "80"))
-# Number of simulated simultaneous clients probing the firewall. >1 fires
-# the port checks concurrently instead of one after another, which is a
-# closer approximation of real multi-client traffic than a strict
-# sequential loop.
+
 CONCURRENT_USERS = int(os.environ.get("CONCURRENT_USERS", "1"))
 REPEATS = int(os.environ.get("REPEATS", "3"))
-# SSH_USER : si renseigné, active le déclenchement à distance du test de
-# ports (voir _check_port_via_peer) -- les tentatives de connexion aux
-# ports 80/23 sont alors émises DEPUIS SSH_HOST (par défaut SERVER_IP)
-# VERS ce DUT, au lieu de l'inverse. BUGFIX (2026-08-14) : sans ce
-# correctif, _check_port() faisait "nc -z SERVER_IP port" DEPUIS ce DUT --
-# cette connexion sort par OUTPUT (jamais filtrée par les règles INPUT
-# installées ci-dessous) et ne teste donc jamais le pare-feu du DUT.
-# Comme SERVER_IP fait tourner un serveur HTTP en permanence et rien sur
-# le port 23 (voir test_ssh.md), allowed_port_80_ratio/blocked_port_23_ratio
-# valaient structurellement ~1.0 quel que soit l'état réel des règles
-# INPUT du DUT. Voir dpi_v1.py pour le même mécanisme déjà en place côté
-# DPI. Laisser SSH_USER vide conserve l'ancien comportement (non fiable,
-# affiché avec un avertissement).
 SSH_USER = os.environ.get("SSH_USER", "")
 SSH_HOST = os.environ.get("SSH_HOST", SERVER_IP)
 RESULTS_FILE = Path(__file__).resolve().with_name("results") / f"firewall_v1_{TRAFFIC_PROFILE}.json"
@@ -83,13 +53,6 @@ RESULTS_FILE.parent.mkdir(parents=True, exist_ok=True)
 
 
 def _read_proc_stat():
-    """Snapshot of aggregate CPU jiffies + context switches from /proc/stat.
-
-    Using /proc/stat instead of mpstat/sysstat keeps this dependency-free
-    (sysstat isn't always installed on a minimal test VM). Reading the
-    "cpu" (aggregate) line is enough to compute a global softirq/irq share
-    over the measurement window; per-core breakdown isn't needed here.
-    """
     ctxt = 0
     cpu_fields = []
     with open("/proc/stat") as f:
@@ -105,13 +68,6 @@ def _read_proc_stat():
 
 
 def _cpu_deltas(before: dict, after: dict) -> dict:
-    """Softirq/irq share (%) and context-switch count over a window.
-
-    Softirq is where netfilter (NF_HOOK) and the network stack's RX path
-    run, so its share of total CPU time is the most relevant baseline
-    figure to compare later against an XDP/eBPF implementation, which is
-    expected to spend far less time here per packet.
-    """
     total_delta = sum(v for k, v in after.items() if k != "ctxt") - sum(v for k, v in before.items() if k != "ctxt")
     if total_delta <= 0:
         return {"softirq_pct": None, "irq_pct": None, "context_switches": after["ctxt"] - before["ctxt"]}
@@ -123,10 +79,6 @@ def _cpu_deltas(before: dict, after: dict) -> dict:
 
 
 def _read_meminfo() -> dict:
-    """Same source/keys/rationale as rate_limiter_v1.py's _read_meminfo:
-    RAM is now a standardized metric captured the same way (before/after
-    snapshot of /proc/meminfo) in every module on both stacks, alongside
-    the existing CPU softirq/context-switch snapshot."""
     values = {}
     try:
         with open("/proc/meminfo") as f:
@@ -163,11 +115,6 @@ def _ram_deltas(before: dict, after: dict) -> dict:
 
 
 def _run_warmup(server_ip: str, port: int, duration: int = 2):
-    """See rate_limiter_v1.py's _run_warmup for the rationale: same
-    target/port/duration, run identically on the XDP/eBPF side
-    (main_xdp.py's execute_traffic_plan) before the measured repeats, so
-    the firewall module's benchmark starts from the same "warm" state
-    (ARP/conntrack populated, CPU frequency settled) on both stacks."""
     print(f"\n--- Warm-up ({duration}s, résultats ignorés) ---")
     try:
         subprocess.run(["ping", "-c", "2", "-W", "2", server_ip], capture_output=True, timeout=10)
@@ -309,21 +256,6 @@ def _run_concurrent(fn, args_list, max_workers):
 
 
 def _run(cmd, critical=True, timeout=15, **kwargs):
-    """Wrapper around subprocess.run that never lets a single non-essential
-    command take down the whole test run.
-
-    - critical=True (default): behaves like the previous `check=True`
-      calls -- if the command fails, the error is printed clearly and then
-      re-raised, since these are rules the test genuinely depends on (e.g.
-      "set default policy to DROP"). Silently continuing here would give
-      misleading results (a firewall test that thinks it's protected when
-      it isn't).
-    - critical=False: used for best-effort/cleanup-style commands (e.g.
-      deleting a qdisc that may not exist yet). Failures are logged but do
-      not stop the script.
-    - Always applies a timeout so a hung command (e.g. a stuck network
-      call) can't block the whole test run indefinitely.
-    """
     kwargs.setdefault("capture_output", True)
     kwargs.setdefault("text", True)
     try:
@@ -344,10 +276,6 @@ def _run(cmd, critical=True, timeout=15, **kwargs):
 
 
 def _check_sudo():
-    """Fail fast with a clear message if passwordless sudo isn't configured,
-    instead of dying later on the first `sudo iptables ...` call with a
-    confusing password prompt / hang.
-    """
     r = subprocess.run(["sudo", "-n", "true"], capture_output=True)
     if r.returncode != 0:
         print("[firewall_v1] ERREUR : sudo sans mot de passe n'est pas configuré pour cet utilisateur. "
@@ -356,11 +284,6 @@ def _check_sudo():
 
 
 def _capture_environment() -> dict:
-    """Record tool/kernel versions alongside the results so a run can be
-    correctly attributed later (e.g. distinguishing "different results
-    because of the code" from "different results because of a kernel or
-    iptables upgrade").
-    """
     def _first_line(cmd):
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
@@ -376,10 +299,6 @@ def _capture_environment() -> dict:
 
 
 def clean_previous_results():
-    # RESULTS_FILE is a per-run snapshot, rewritten every launch -- safe to
-    # clear so a crashed run can't leave stale data behind. CSV_FILE is
-    # append-only by design (see the "a" mode below): it accumulates one
-    # row per launch and must never be deleted here, or history is lost.
     if RESULTS_FILE.exists():
         RESULTS_FILE.unlink()
     print("[firewall_v1] Ancien snapshot JSON supprimé (l'historique CSV est conservé)")
@@ -418,26 +337,12 @@ def setup():
     _run(["sudo", "iptables", "-F", "INPUT"])
     _run(["sudo", "iptables", "-P", "INPUT", "DROP"])
     _run(["sudo", "iptables", "-A", "INPUT", "-i", "lo", "-j", "ACCEPT"])
-    # BUGFIX (2026-08-12): allow_icmp=False had no real effect. The generic
-    # ESTABLISHED,RELATED ACCEPT rule just below is unconditional and also
-    # covers ICMP: when this host runs `ping SERVER_IP`, the echo-request
-    # leaves via OUTPUT (never filtered here) and the echo-*reply* coming
-    # back is seen by conntrack as RELATED to that request, so it always
-    # got accepted regardless of allow_icmp. This DROP must come first (a
-    # single-packet-match away from the top) so ICMP never reaches that
-    # generic RELATED rule at all when the profile says ICMP should be
-    # blocked.
     if not profile_settings["allow_icmp"]:
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "icmp", "-j", "DROP"])
     _run(["sudo", "iptables", "-A", "INPUT", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
     _run(["sudo", "iptables", "-A", "INPUT", "-m", "conntrack", "--ctstate", "INVALID", "-j", "DROP"])
     _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", "22", "-j", "ACCEPT"])
 
-    # NOTE: when protect_http is active, port 80 must NOT get an
-    # unconditional ACCEPT here, otherwise iptables matches that rule
-    # first (rules are evaluated in order) and the rate-limiting rules
-    # added later are dead code that never fires. Port 80 is instead
-    # handled entirely by the protect_http block below.
     for port in profile_settings["allowed_ports"]:
         if port == 53:
             _run(["sudo", "iptables", "-A", "INPUT", "-p", "udp", "--dport", "53", "-j", "ACCEPT"])
@@ -452,18 +357,9 @@ def setup():
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(port), "-j", "DROP"])
 
     if profile_settings["protect_http"]:
-        # Established/related port-80 connections are already accepted by
-        # the generic conntrack rule earlier, so this only rate-limits NEW
-        # connections.
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", "80", "-m", "conntrack", "--ctstate", "NEW", "-m", "limit", "--limit", "20/min", "--limit-burst", "10", "-j", "ACCEPT"])
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", "80", "-m", "conntrack", "--ctstate", "NEW", "-j", "DROP"])
 
-    # BUGFIX : ce print n'était pas indenté (colonne 0), donc en dehors de
-    # setup(). Il s'exécutait au chargement du module (import), avant même
-    # _check_sudo()/setup(), et affichait un message trompeur affirmant que
-    # les règles étaient déjà appliquées avant qu'elles ne le soient
-    # réellement. Il est maintenant la dernière instruction de setup(),
-    # exécutée une fois les règles iptables effectivement posées.
     print(f"[firewall_v1] Règles stateful appliquées pour le profil {TRAFFIC_PROFILE} sur {INTERFACE}")
 
 
@@ -520,16 +416,6 @@ _USE_SSH_PEER = False  # résolu une fois en tête de test()
 
 
 def _ensure_local_http_server(port: int):
-    """Démarre un service d'écoute local (python3 -m http.server) sur ce
-    DUT, sur `port`. Nécessaire pour _run_curl_via_peer() (port HTTP_PORT)
-    ET pour _check_port_via_peer() (ports HTTP_PORT et 23) : sans service
-    en écoute, un `nc -z`/`curl` échoué ne prouve rien -- ça arrive aussi
-    bien avec un pare-feu grand ouvert que correctement fermé, tant que
-    rien n'écoute derrière. Idempotent PAR PORT (voir main_xdp.py, même
-    correctif 2026-08-14 : un unique global `_local_http_server_proc`
-    valable pour un seul port à la fois faisait qu'un deuxième appel avec
-    un port différent trouvait ce global déjà défini et ne démarrait
-    jamais le second service)."""
     global LOCAL_IP
     LOCAL_IP = _get_local_ip(INTERFACE)
     proc = _local_listener_procs.get(port)
@@ -569,13 +455,6 @@ atexit.register(_stop_local_http_server)
 
 
 def _check_port_via_peer(port: int) -> bool:
-    """Équivalent de l'ancien _check_port(), MAIS déclenché DEPUIS SSH_HOST
-    (par défaut SERVER_IP) VERS l'IP locale de ce DUT, via SSH -- pour que
-    la tentative de connexion traverse réellement la chaîne INPUT du DUT
-    au lieu de sortir en OUTPUT (voir le commentaire sur SSH_USER plus
-    haut pour le rationale complet). Nécessite SSH_USER renseigné et un
-    accès SSH sans mot de passe DUT -> SSH_HOST déjà en place (voir
-    test_ssh.md)."""
     if not SSH_USER or not LOCAL_IP:
         return False
     remote_cmd = f"nc -z -w 2 {LOCAL_IP} {port}"
@@ -589,17 +468,6 @@ def _check_port_via_peer(port: int) -> bool:
 
 
 def _aggregate_repeats(runs):
-    """BUGFIX (2026-08-14) : jusqu'ici, chaque script individuel netfilter
-    faisait la moyenne de quelques champs À LA MAIN, à l'intérieur de la
-    boucle REPEATS, et ne conservait jamais le détail brut par répétition
-    -- une fois le script terminé, impossible de revoir la valeur de la
-    répétition 2 sur 3, ni d'avoir un écart-type. Contrairement à
-    main_xdp.py::_aggregate_repeats() (dont cette fonction est une copie
-    conforme), qui garde `runs` (une entrée brute par répétition) et
-    calcule moyenne/médiane/écart-type pour CHAQUE métrique numérique. Une
-    valeur manquante (None) sur une répétition n'entache pas la moyenne
-    des autres (contrairement à un simple compteur/ratio qui mélangeait
-    les échecs partiels sans marqueur)."""
     if not runs:
         return {"repeats_completed": 0, "runs": []}
     keys = set()
@@ -674,11 +542,6 @@ def test():
 
         print(f"\n--- Port autorisé (80) ({CONCURRENT_USERS} client(s) simultané(s), run {i+1}/{REPEATS}) ---")
 
-        # NOTE: no randomized delay here (deliberately). This traffic is
-        # meant to be replayed identically against every packet-filtering
-        # stack under comparison (netfilter/tc today, XDP/eBPF later); only
-        # CONCURRENT_USERS should vary the load shape, as an explicit,
-        # controlled parameter set per run.
         def _check_port(port):
             if _USE_SSH_PEER:
                 return _check_port_via_peer(port)
@@ -701,18 +564,6 @@ def test():
         rules = subprocess.run(["sudo", "iptables", "-S", "INPUT"], capture_output=True, text=True)
         stateful_rules.append(rules.stdout.strip().splitlines()[:10])
 
-        # BUGFIX (2026-08-22) : throughput/pps/packet_loss_pct n'étaient
-        # mesurés qu'UNE FOIS, après la boucle REPEATS -- un point de
-        # mesure unique sans aucune marge d'erreur. Confirmé sur 3 campagnes
-        # distinctes : cette sonde ponctuelle a échoué (pps/packet_loss_pct
-        # = null) sur firewall/saturated puis firewall/malicious, sur les
-        # deux stacks, alors que rate_limiter/combined (qui mesurent à
-        # CHAQUE répétition, comme ci-dessous) n'ont jamais ce problème.
-        # Alignement sur ce même schéma : mesuré à chaque répétition,
-        # accumulé dans `runs` (moyenne/médiane/écart-type via
-        # _aggregate_repeats), tout en gardant les scalaires de premier
-        # niveau = dernière répétition, comme rate_limiter_v1.py le fait
-        # déjà pour throughput_mbps/pps/packet_loss_pct.
         print(f"\n--- Débit iperf TCP (port autorisé, run {i+1}/{REPEATS}) ---")
         iperf_tcp = _run_iperf_tcp_probe(SERVER_IP, IPERF_PORT, duration=3)
         print(f"\n--- Sondage pps iperf UDP (port autorisé, run {i+1}/{REPEATS}) ---")
@@ -772,16 +623,6 @@ def cleanup():
     print("[firewall_v1] Nettoyage OK")
 
 
-# ==========================================
-# NETTOYAGE GARANTI : Ctrl+C, SIGTERM, ou toute
-# sortie inattendue ne doivent JAMAIS laisser la
-# politique INPUT en DROP-par-défaut.
-# ==========================================
-# setup() applique la politique DROP + les règles ACCEPT/BLOCK avant même
-# d'entrer dans le bloc try/finally de __main__ (voir plus bas) : un
-# Ctrl+C reçu pendant setup() lui-même contournerait donc un simple
-# try/finally classique. Un gestionnaire de signal global couvre ce cas,
-# en plus de celui d'une interruption pendant test().
 _cleanup_done = False
 
 
@@ -836,12 +677,6 @@ if __name__ == "__main__":
         except OSError as e:
             print(f"[firewall_v1] ATTENTION : échec de l'écriture du JSON de résultats ({e}).")
 
-        # CSV export: one flat row per run, using Python's csv module (handles
-        # quoting/escaping correctly) instead of manual string formatting, so
-        # the file opens cleanly in Excel/pandas even if a value ever contains
-        # a comma. Columns are intentionally named/ordered the same way across
-        # all 4 test modules (see parameters.md) so the CSVs can be
-        # concatenated directly for analysis.
         csv_row = {
             "stack": results["stack"],
             "module": "firewall_v1",

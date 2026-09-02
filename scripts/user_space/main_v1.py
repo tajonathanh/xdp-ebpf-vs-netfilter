@@ -14,27 +14,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import quote
 
-# See test/firewall_v1.py for the rationale: keep this constant in sync
-# across all test modules so the netfilter/tc stack reports the same
-# result schema as the future XDP/eBPF stack.
 STACK = "netfilter_tc"
-
-# Number of simulated simultaneous clients in combined mode. >1 launches
-# the traffic plan concurrently (N independent client "sessions" running
-# at once) instead of one strict sequential pass.
 CONCURRENT_USERS = int(os.environ.get("CONCURRENT_USERS", "1"))
-# Optional TLS endpoint for the HTTPS DPI-bypass demo (see dpi_v1.py and
-# parameters.md). Skipped automatically if unreachable.
 HTTPS_PORT = int(os.environ.get("HTTPS_PORT", "8443"))
-# SSH_USER/SSH_HOST/IFB_DEV : mêmes variables et même rationale que dans
-# rate_limiter_v1.py et dpi_v1.py (déjà corrigés) -- voir ces deux
-# fichiers pour le détail complet. run_combined_mode() ci-dessous a sa
-# PROPRE implémentation du rate limiter et du test DPI (elle n'appelle
-# pas rate_limiter_v1.py / dpi_v1.py), donc les corrections apportées à
-# ces deux modules ne s'appliquaient jamais au mode combiné : c'est ce
-# que ce patch corrige, en dupliquant ici le même mécanisme (ifb pour le
-# rate limiter, SSH peer pour le DPI) plutôt qu'en factorisant
-# l'ensemble (hors périmètre de ce correctif).
 SSH_USER = os.environ.get("SSH_USER", "")
 SSH_HOST = os.environ.get("SSH_HOST", None)  # résolu après get_server_ip()
 IFB_DEV = os.environ.get("IFB_DEV", "ifb0")
@@ -74,25 +56,8 @@ SSH_HOST = SSH_HOST or SERVER_IP
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 MODULES = ("firewall_v1", "rate_limiter_v1", "dpi_v1")
-
-# Unique per-launch identifier so results from this run never overwrite a
-# previous run's files -- every launch of main_v1.py gets its own snapshot.
 RUN_ID = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-
-# Ever-growing, append-only master CSV living in THIS script's own
-# results/ folder (never merged with main_xdp.py's folder). One row per
-# test run (individual module or combined mode) -- this is the file to
-# open in pandas/Excel to compare runs/profiles over time. The per-run
-# JSON/CSV files stay as the detailed snapshot of a single run.
 MASTER_CSV = RESULTS_DIR / "master_results.csv"
-# BUGFIX (2026-08-14) : cette liste ne correspondait plus à celle de
-# main_xdp.py (il manquait "attach_mode", "interface", "repeats" et
-# "repeats_completed") alors que le commentaire de main_xdp.py exige
-# explicitement les deux strictement identiques. run_combined_mode()
-# calculait déjà repeats/repeats_completed/interface pour son export --
-# extrasaction="ignore" les faisait disparaître silencieusement à
-# l'écriture, sans erreur. Colonnes et ordre désormais identiques aux deux
-# scripts -- voir le même commentaire côté main_xdp.py.
 MASTER_FIELDNAMES = [
     "run_id", "timestamp", "script", "stack", "mode", "module", "target",
     "traffic_profile", "interface", "concurrent_users", "attach_mode",
@@ -102,14 +67,8 @@ MASTER_FIELDNAMES = [
     "ram_used_delta_mb", "test_duration_s",
     "extra_metrics_json",
 ]
-# Filenames stamped with a run_id look like "..._20260729_141530.json" --
-# never delete those during cleanup, only the master CSV and fixed-name
-# transient files (e.g. the raw per-module files written by the child
-# test scripts, which those scripts overwrite themselves on each launch).
+
 _RUN_ID_SUFFIX_RE = re.compile(r"_\d{8}_\d{6}\.(json|csv)$")
-# firewall_v1.py / dpi_v1.py / rate_limiter_v1.py each own an append-only
-# CSV (firewall_v1_<profile>.csv, etc.) that accumulates one row per
-# launch -- never delete those here either.
 _MODULE_CSV_RE = re.compile(r"^(firewall_v1|dpi_v1|rate_limiter_v1)_[a-z]+\.csv$")
 
 
@@ -292,15 +251,6 @@ def _cpu_deltas(before: dict, after: dict) -> dict:
 
 
 def _run_pps_probe(server_ip: str, port: int, duration: int = 3, packet_len: int = 64, reverse: bool = True):
-    """See test/rate_limiter_v1.py's _run_pps_probe for the rationale:
-    small-packet UDP burst to surface achieved packets/second, which is
-    where a netfilter/tc vs XDP/eBPF gap is expected to actually show up.
-
-    BUGFIX (parité de direction avec XDP) : reverse=True par défaut, comme
-    rate_limiter_v1.py::_run_pps_probe et main_xdp.py::_run_pps_probe --
-    voir le commentaire de _run_iperf_mbps() ci-dessus pour le rationale
-    complet.
-    """
     if not shutil.which("iperf3"):
         return {"packets": None, "pps": None, "error": "iperf3_not_available"}
     cmd = ["iperf3", "-c", server_ip, "-p", str(port), "-u", "-b", "0", "-l", str(packet_len), "-t", str(duration), "-J"]
@@ -373,10 +323,6 @@ def _ram_deltas(before: dict, after: dict) -> dict:
 
 
 def _run_warmup(server_ip: str, port: int, duration: int = 2):
-    """See test/rate_limiter_v1.py's _run_warmup for the rationale. Run
-    identically here (combined mode) and in main_xdp.py's
-    run_benchmark_cycle, before any measured repetition, so warm-up itself
-    is never a source of asymmetry between the two stacks."""
     print(f"\n--- Warm-up ({duration}s, résultats ignorés) ---")
     try:
         subprocess.run(["ping", "-c", "2", "-W", "2", server_ip], capture_output=True, timeout=10)
@@ -404,11 +350,6 @@ def _https_reachable(server_ip: str, port: int) -> bool:
 
 
 def _run_https_bypass_demo(server_ip: str, port: int):
-    """See test/dpi_v1.py's _run_https_bypass_demo for the rationale: the
-    same attack signatures sent over TLS should be invisible to the
-    cleartext string-matching DPI rules, demonstrating a real limitation
-    of this approach. Skipped (not failed) if no TLS listener is reachable.
-    """
     if not _https_reachable(server_ip, port):
         return {"ran": False, "reason": "https_port_unreachable", "port": port}
     requests_result = []
@@ -435,28 +376,11 @@ def _run_https_bypass_demo(server_ip: str, port: int):
 
 
 def _fetch_iptables_hit_counts() -> dict:
-    # NOTE: `iptables-save -c` prefixes each rule with "[pkts:bytes]", it
-    # does not expose an inline "-c pkts bytes" token (that format only
-    # comes from `iptables -S -c` / `-L -v`). The previous regex never
-    # matched, so every counter silently stayed at 0.
     counts = {"HTTP_PACKET": 0, "DPI_HTTP_SIG": 0, "DNS_PACKET": 0}
-    # Per-signature breakdown, same approach as dpi_v1.py's own
-    # _fetch_iptables_rule_hits() and matching the eBPF side's per-signature
-    # "detections" map -- only count the DROP rule per signature (not the
-    # paired LOG rule for the same match, which would double the count).
     detections_by_signature = {name: 0 for name in DPI_SIGNATURES}
     res = subprocess.run(["sudo", "iptables-save", "-c"], capture_output=True, text=True)
     for line in res.stdout.splitlines():
-        # BUGFIX (2026-08-14) : les backends nf_tables d'iptables entourent
-        # de guillemets la valeur --string dans iptables-save (voir la note
-        # équivalente dans dpi_v1.py::_fetch_iptables_rule_hits()) -- sans
-        # ça, detections_by_signature restait à 0 pour LES 3 signatures sur
-        # un backend nf_tables, indépendamment de l'encodage union_select.
         line = line.replace('"', '')
-        # BUGFIX (2026-08-12): the DPI/HTTP DROP rules that actually fire
-        # now live on OUTPUT too (see run_combined_mode()) -- INPUT-only
-        # counting always undercounted (usually to 0) since the outbound
-        # request carrying the payload is what OUTPUT blocks.
         if "-A INPUT" not in line and "-A OUTPUT" not in line:
             continue
         counter_match = re.match(r"\[(\d+):(\d+)\]", line.strip())
@@ -468,9 +392,6 @@ def _fetch_iptables_hit_counts() -> dict:
                 counts[key] += packets
         if "-j DROP" in line:
             for name, payload in DPI_SIGNATURES.items():
-                # BUGFIX (2026-08-14) : la règle installée par run_combined_mode()
-                # utilise désormais quote(sig) (voir sa note) -- chercher le
-                # payload brut ne retrouve plus jamais la ligne pour "union select".
                 if f"--string {quote(payload)}" in line:
                     detections_by_signature[name] += packets
     counts["DPI_HTTP_SIG_by_signature"] = detections_by_signature
@@ -478,34 +399,13 @@ def _fetch_iptables_hit_counts() -> dict:
 
 
 def _reset_network_state():
-    """Remet iptables/ufw/tc dans un état neutre.
-
-    Doit être totalement incapable de lever une exception : cette fonction
-    est maintenant aussi appelée depuis le gestionnaire de signal global et
-    depuis atexit (voir plus bas), donc une erreur ici ne doit jamais
-    empêcher les commandes de nettoyage suivantes de s'exécuter.
-    """
     reset_cmds = [
-        # IMPORTANT : restaurer la policy par défaut AVANT de flush les
-        # règles. run_combined_mode() fait "iptables -P INPUT DROP" puis
-        # ajoute des règles ACCEPT ciblées ; "iptables -F" seul ne touche
-        # jamais la policy par défaut d'une chaîne (voir iptables(8)), donc
-        # sans ces lignes on se retrouvait avec une chaîne INPUT vide mais
-        # une policy toujours à DROP -- plus aucun paquet entrant accepté
-        # (ping, DNS, HTTP...) tant qu'on ne relance pas "iptables -P INPUT
-        # ACCEPT" à la main.
         ["sudo", "iptables", "-P", "INPUT", "ACCEPT"],
         ["sudo", "iptables", "-P", "FORWARD", "ACCEPT"],
         ["sudo", "iptables", "-P", "OUTPUT", "ACCEPT"],
         ["sudo", "iptables", "-F"],
         ["sudo", "ufw", "--force", "reset"],
         ["sudo", "tc", "qdisc", "del", "dev", INTERFACE, "root"],
-        # BUGFIX (parité avec rate_limiter_v1.py::cleanup()) : run_combined_mode()
-        # shape maintenant l'ingress via ifb0 (voir _setup_ifb()) au lieu d'un
-        # qdisc "root" seul -- il faut donc aussi nettoyer le qdisc "ingress"
-        # de INTERFACE et le device ifb0 lui-même, sinon ils restent en place
-        # d'un run à l'autre (et le lien -R que tc filter attend sur IFB_DEV
-        # continuerait à shaper le trafic mesuré des runs individuels suivants).
         ["sudo", "tc", "qdisc", "del", "dev", INTERFACE, "ingress"],
         ["sudo", "tc", "qdisc", "del", "dev", IFB_DEV, "root"],
         ["sudo", "ip", "link", "set", "dev", IFB_DEV, "down"],
@@ -517,12 +417,6 @@ def _reset_network_state():
         except (subprocess.TimeoutExpired, OSError) as e:
             print(f"[main_v1] Avertissement : échec de nettoyage sur '{' '.join(cmd)}' ({e})")
 
-
-# ==========================================
-# NETTOYAGE GARANTI : Ctrl+C, SIGTERM, ou toute
-# sortie inattendue ne doivent jamais laisser
-# iptables/ufw/tc dans un état modifié par le test.
-# ==========================================
 _cleanup_done = False
 
 
@@ -552,8 +446,6 @@ atexit.register(_safe_cleanup)
 
 
 def _run_concurrent(fn, args_list, max_workers):
-    """Same helper as firewall_v1.py / dpi_v1.py / main_xdp.py: fire fn(*args)
-    for each entry concurrently instead of sequentially when max_workers > 1."""
     results = []
     if max_workers <= 1:
         for args in args_list:
@@ -567,9 +459,6 @@ def _run_concurrent(fn, args_list, max_workers):
 
 
 def _firewall_test_params(profile: str) -> dict:
-    """Mêmes valeurs que test() dans firewall_v1.py (et _firewall_test_params
-    dans main_xdp.py) : nombre de pings et de tentatives de connexion par
-    port, selon le profil."""
     if profile == "saturated":
         return {"ping_count": 10, "port_attempts": 5}
     elif profile == "malicious":
@@ -578,9 +467,6 @@ def _firewall_test_params(profile: str) -> dict:
 
 
 def _dpi_test_params(profile: str) -> dict:
-    """Mêmes valeurs que test() dans dpi_v1.py (et _dpi_test_params dans
-    main_xdp.py) : nombre de requêtes bénignes/malveillantes par
-    répétition, selon le profil."""
     if profile == "saturated":
         return {"benign_count": 4, "malicious_count": 2}
     elif profile == "malicious":
@@ -589,8 +475,6 @@ def _dpi_test_params(profile: str) -> dict:
 
 
 def _rate_limiter_profile_settings(profile: str) -> dict:
-    """Même mapping que get_profile_settings() dans rate_limiter_v1.py
-    (notation tc : rate/burst en mbit/k)."""
     return {
         "simple": {"rate": "8mbit", "burst": "32k", "duration": 4},
         "saturated": {"rate": "2mbit", "burst": "16k", "duration": 8},
@@ -599,8 +483,6 @@ def _rate_limiter_profile_settings(profile: str) -> dict:
 
 
 def _run_pps_flood(server_ip: str, port: int, duration: int = 3) -> dict:
-    """Identique à _run_pps_flood dans firewall_v1.py / main_xdp.py : flood
-    SYN via hping3, mesuré côté client."""
     cmd = ["sudo", "hping3", "-S", "-p", str(port), "--flood", "-c", "20000", server_ip]
     raw_output = ""
     proc = None
@@ -631,21 +513,6 @@ def _run_pps_flood(server_ip: str, port: int, duration: int = 3) -> dict:
 
 
 def _run_curl_dpi(payload: str = None) -> bool:
-    """Mirrors dpi_v1.py's request generation: benign requests hit the bare
-    URL, malicious requests embed the attack signature as a URL query
-    param (?probe=...) -- matching the same iptables -m string DPI rules
-    used by the standalone dpi_v1.py test, so results are comparable.
-
-    BUGFIX (2026-08-14) : payload passait tel quel dans la query string,
-    sans quote() -- contrairement à dpi_v1.py/main_xdp.py. Pour
-    "union select" (le seul des 3 payloads avec un espace), curl reçoit
-    un argument contenant un espace littéral au milieu de l'URL, que curl
-    refuse d'envoyer ("URL using bad/illegal format", code retour 3) --
-    c'est très probablement l'origine du "échoue à s'envoyer côté curl,
-    code retour 3" documenté dans README.md/etat_du_projet.md, mais ça ne
-    concernait que ce chemin combiné, pas dpi_v1.py/main_xdp.py (qui, eux,
-    envoient bien la requête mais ne détectaient pas la signature -- voir
-    leur propre correctif du même jour)."""
     url = f"http://{SERVER_IP}:{HTTP_PORT}/"
     if payload:
         url += f"?probe={quote(payload)}"
@@ -660,17 +527,6 @@ def _run_curl_dpi(payload: str = None) -> bool:
 
 
 def _run_iperf_mbps(duration: int = 4, reverse: bool = True) -> dict:
-    """Mirrors main_xdp.py's _run_iperf_client: mbps plus retransmits/
-    lost_packets from iperf3's own JSON (previously discarded).
-
-    BUGFIX (parité de direction avec XDP) : reverse=True par défaut, comme
-    _run_iperf_client() dans main_xdp.py (voir son commentaire du
-    2026-08-08) et comme rate_limiter_v1.py::test(). Sans -R, ce test
-    mesurait de l'EGRESS (ce DUT -> SERVER_IP) alors que le hook XDP est
-    ingress-only et que main_xdp.py teste donc du SERVER_IP -> DUT : les
-    deux stacks ne bridaient pas le même sens de trafic. Voir aussi
-    run_combined_mode() plus bas (setup ifb0/mirred au lieu d'un tc qdisc
-    "root" simple) qui doit rester cohérent avec ce changement de sens."""
     cmd = ["iperf3", "-c", SERVER_IP, "-p", str(IPERF_PORT), "-t", str(duration), "-J"]
     if reverse:
         cmd.append("-R")
@@ -687,10 +543,6 @@ def _run_iperf_mbps(duration: int = 4, reverse: bool = True) -> dict:
 
 
 def _aggregate_repeats(runs: list) -> dict:
-    """Identique à _aggregate_repeats dans main_xdp.py : moyenne/médiane/
-    écart-type par métrique numérique sur l'ensemble des répétitions, plus
-    les valeurs brutes de chaque répétition (clé 'runs') pour ne rien
-    perdre."""
     if not runs:
         return {"repeats_completed": 0, "runs": []}
     keys = set()
@@ -709,10 +561,6 @@ def _aggregate_repeats(runs: list) -> dict:
 
 
 def _setup_ifb():
-    """Voir rate_limiter_v1.py::_setup_ifb pour le rationale complet.
-    Crée/active le device ifb utilisé pour rediriger l'ingress de
-    INTERFACE vers un qdisc classique (htb), nécessaire car un qdisc
-    "root" seul ne s'applique nativement qu'à l'egress."""
     _run(["sudo", "modprobe", "ifb", "numifbs=1"], critical=False)
     _run(["sudo", "ip", "link", "add", IFB_DEV, "type", "ifb"], critical=False)
     _run(["sudo", "ip", "link", "set", "dev", IFB_DEV, "up"])
@@ -724,7 +572,6 @@ def _teardown_ifb():
 
 
 def _get_local_ip(iface: str):
-    """Voir main_xdp.py::_get_local_ip / dpi_v1.py::_get_local_ip."""
     try:
         res = subprocess.run(["ip", "-j", "addr", "show", "dev", iface],
                               capture_output=True, text=True, timeout=10)
@@ -745,11 +592,6 @@ _USE_SSH_PEER = False
 
 
 def _ensure_local_http_server(port: int):
-    """Voir dpi_v1.py::_ensure_local_http_server pour le rationale. Idempotent
-    PAR PORT (dict port -> Popen), voir main_xdp.py/firewall_v1.py, même
-    correctif 2026-08-14 (un unique global valable pour un seul port à la
-    fois empêchait de faire tourner le service DPI sur HTTP_PORT ET le
-    service de test de port sur 23 en même temps)."""
     global LOCAL_IP
     LOCAL_IP = _get_local_ip(INTERFACE)
     proc = _local_listener_procs.get(port)
@@ -789,10 +631,6 @@ atexit.register(_stop_local_http_server)
 
 
 def _check_port_via_peer(port: int) -> bool:
-    """Voir firewall_v1.py::_check_port_via_peer pour le rationale complet
-    (BUGFIX 2026-08-14) : déclenche "nc -z" DEPUIS SSH_HOST VERS l'IP
-    locale de ce DUT, pour que la tentative de connexion traverse
-    réellement la chaîne INPUT testée, au lieu de sortir en OUTPUT."""
     if not SSH_USER or not LOCAL_IP:
         return False
     remote_cmd = f"nc -z -w 2 {LOCAL_IP} {port}"
@@ -825,19 +663,8 @@ def run_combined_mode():
               "testées) -- ces deux métriques ne reflètent pas le pare-feu réel du DUT.")
 
     try:
-        # Règles firewall + DPI : appliquées UNE FOIS, comme setup() dans
-        # firewall_v1.py / dpi_v1.py. Le rate limiter, lui, est réappliqué à
-        # CHAQUE répétition plus bas -- exactement comme setup(iface) dans
-        # rate_limiter_v1.py -- donc pas de tc ici.
         _run(["sudo", "iptables", "-P", "INPUT", "DROP"])
         _run(["sudo", "iptables", "-A", "INPUT", "-i", "lo", "-j", "ACCEPT"])
-        # BUGFIX (2026-08-12): même correctif que firewall_v1.py::setup() --
-        # le profil "malicious" doit bloquer l'ICMP (comme côté eBPF/XDP),
-        # mais la règle générique ESTABLISHED,RELATED ci-dessous couvre
-        # aussi l'ICMP : l'echo-reply à un ping sortant de cette machine est
-        # vu par conntrack comme RELATED et serait accepté avant même
-        # d'atteindre une règle ICMP spécifique. Ce DROP doit donc précéder
-        # la règle ESTABLISHED,RELATED pour avoir un effet réel.
         if TRAFFIC_PROFILE == "malicious":
             _run(["sudo", "iptables", "-A", "INPUT", "-p", "icmp", "-j", "DROP"])
         _run(["sudo", "iptables", "-A", "INPUT", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
@@ -847,18 +674,8 @@ def run_combined_mode():
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "udp", "--dport", "53", "-j", "ACCEPT"])
         _run(["sudo", "ufw", "allow", "53/udp"])
         _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT), "-j", "LOG", "--log-prefix", "HTTP_PACKET: "])
-        # BUGFIX (2026-08-12): même correctif que dpi_v1.py::setup() -- les
-        # requêtes curl malveillantes envoyées PAR cette machine vers
-        # SERVER_IP partent en OUTPUT, jamais en INPUT ; seule la réponse
-        # HTTP (sans le payload) traverse INPUT. Les règles DPI n'avaient
-        # donc jamais matché en pratique. On les reproduit sur OUTPUT.
+
         _run(["sudo", "iptables", "-A", "OUTPUT", "-p", "tcp", "--sport", str(HTTP_PORT), "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
-        # NOTE: DPI signature/DROP rules must be inserted BEFORE the generic
-        # HTTP ACCEPT rule (iptables stops at the first match). Same attack
-        # signatures as dpi_v1.py.
-        # BUGFIX (2026-08-14) : matche désormais quote(sig), la forme
-        # réellement envoyée par _run_curl_dpi() (voir sa note) -- "union
-        # select" (avec un espace) ne matchait jamais un paquet réel.
         for sig in ("malicious_payload_test", "sqlmap", "union select"):
             wire_sig = quote(sig)
             _run(["sudo", "iptables", "-A", "INPUT", "-p", "tcp", "--dport", str(HTTP_PORT),
@@ -891,10 +708,6 @@ def run_combined_mode():
         cpu_before = _read_proc_stat()
         ram_before = _read_meminfo()
         combined_start = time.monotonic()
-
-        # Warm-up : même cible/port/durée que côté rate_limiter_v1.py /
-        # main_xdp.py, résultats ignorés -- une seule fois, après la mise
-        # en place des règles iptables/tc, avant la boucle de répétitions.
         _run_warmup(SERVER_IP, int(IPERF_PORT), duration=2)
 
         traffic_runs = []
@@ -903,8 +716,6 @@ def run_combined_mode():
             print(f"\n--- Répétition {i + 1}/{REPEATS} (combiné) ---")
             m = {}
 
-            # -- Firewall : ping + port autorisé (80) / bloqué (23), mêmes
-            # valeurs que firewall_v1.py pour ce profil --
             try:
                 ping_res = subprocess.run(["ping", "-c", str(fw_params["ping_count"]), SERVER_IP],
                                            capture_output=True, text=True,
@@ -930,43 +741,23 @@ def run_combined_mode():
             m["port_23_blocked"] = not any(blocked_results) if blocked_results else True
             m["port_check_via_ssh_peer"] = _USE_SSH_PEER
 
-            # pps flood : une seule fois, à la dernière répétition, comme
-            # firewall_v1.py / main_xdp.py -- pas à chaque répétition, pour
-            # rester comparable quel que soit REPEATS.
             if i == REPEATS - 1 and TRAFFIC_PROFILE in ("saturated", "malicious") and shutil.which("hping3"):
                 print("[main_v1] Flood SYN (hping3) sur port bloqué 23 (mesure pps)...")
                 pps_flood = _run_pps_flood(SERVER_IP, 23, duration=3)
                 m["pps_flood_pps"] = pps_flood["pps"]
                 m["pps_flood_packets"] = pps_flood["packets"]
 
-            # -- DPI : requêtes bénignes + malveillantes, mêmes valeurs que
-            # dpi_v1.py pour ce profil, taux de succès HTTP global --
             benign_args = [(None,) for _ in range(dpi_params["benign_count"])]
             malicious_args = [(payload,) for _ in range(dpi_params["malicious_count"]) for payload in DPI_SIGNATURES.values()]
             all_http = _run_concurrent(_run_curl_dpi, benign_args + malicious_args, CONCURRENT_USERS)
             m["http_success_rate"] = sum(1 for r in all_http if r) / len(all_http) if all_http else 0.0
             m["http_requests_total"] = len(all_http)
 
-            # -- Rate limiter : débit avant/après, tc réappliqué à CHAQUE
-            # répétition comme setup(iface) dans rate_limiter_v1.py (donc la
-            # toute première mesure "avant" de la répétition 1 est sans
-            # limite ; les suivantes héritent de la limite laissée par la
-            # répétition précédente, comme côté rate_limiter_v1.py) --
             before_result = _run_iperf_mbps(rl_settings["duration"])
             before_mbps = before_result["mbps"]
             m["before_limit_mbps"] = before_mbps
             m["before_limit_retransmits"] = before_result["retransmits"]
             m["before_limit_lost_packets"] = before_result["lost_packets"]
-            # BUGFIX (parité de direction/point d'application avec XDP) :
-            # un qdisc "root" classique sur `interface` ne shape que
-            # l'EGRESS. Le hook XDP est ingress-only et le trafic mesuré
-            # (voir _run_iperf_mbps/_run_pps_probe, reverse=True) arrive
-            # maintenant en ingress -- il faut donc shaper l'ingress ici
-            # aussi, via ifb0 + redirection mirred, exactement comme
-            # rate_limiter_v1.py::setup(). _setup_ifb()/_teardown_ifb()
-            # existaient déjà dans ce fichier mais n'étaient jamais
-            # appelées : run_combined_mode() avait sa propre implémentation
-            # tc restée sur l'ancien schéma (root, egress, pré-correctif).
             _setup_ifb()
             _run(["sudo", "tc", "qdisc", "del", "dev", interface, "ingress"], critical=False)
             _run(["sudo", "tc", "qdisc", "del", "dev", IFB_DEV, "root"], critical=False)
@@ -980,11 +771,6 @@ def run_combined_mode():
             _run(["sudo", "tc", "class", "add", "dev", IFB_DEV, "parent", "1:", "classid", "1:1", "htb",
                   "rate", rl_settings["rate"], "ceil", rl_settings["rate"],
                   "burst", rl_settings["burst"], "cburst", rl_settings["burst"]])
-            # sport OU dport (deux règles) : avec -R, les données mesurées
-            # entrent avec sport == IPERF_PORT (c'est le serveur qui les
-            # envoie) -- ne filtrer que sur dport les aurait laissées hors
-            # classe 1:1, donc non limitées. Même symétrie que
-            # rate_limiter_v1.py::setup() et xdp_rate_limiter() (rate_limiter.c).
             _run(["sudo", "tc", "filter", "add", "dev", IFB_DEV, "protocol", "ip", "parent", "1:0", "prio", "1", "u32",
                   "match", "ip", "sport", str(IPERF_PORT), "0xffff", "flowid", "1:1"])
             _run(["sudo", "tc", "filter", "add", "dev", IFB_DEV, "protocol", "ip", "parent", "1:0", "prio", "2", "u32",
@@ -1013,8 +799,6 @@ def run_combined_mode():
 
         https_bypass_demo = _run_https_bypass_demo(SERVER_IP, HTTPS_PORT)
         iptables_hits = _fetch_iptables_hit_counts()
-        # NOTE: avoid shell=True with a piped shell string -- run dmesg
-        # directly and filter in Python instead.
         try:
             dmesg = subprocess.run(["dmesg"], capture_output=True, text=True, timeout=10)
             dmesg_lines = dmesg.stdout.splitlines()
@@ -1048,12 +832,6 @@ def run_combined_mode():
         out_file.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(f"[main_v1] JSON combiné sauvegardé : {out_file}")
 
-        # CSV export : mêmes colonnes communes que le mode combiné de
-        # main_xdp.py (module, stack, target, traffic_profile, repeats,
-        # repeats_completed, concurrent_users, cpu_softirq_pct,
-        # cpu_context_switches, status), métriques spécifiques compactées
-        # dans extra_metrics_json -- pour que les deux stacks se
-        # concatènent sans renommage de colonnes.
         csv_file = RESULTS_DIR / f"combined_{TRAFFIC_PROFILE}_{RUN_ID}.csv"
         csv_row = {
             "module": "combined",
@@ -1273,10 +1051,6 @@ if __name__ == "__main__":
         except OSError as e:
             print(f"[main_v1] ATTENTION : échec de l'écriture du résumé global ({e}).")
 
-        # Master CSV: one row per module, common columns first (so all 3 rows
-        # line up in a spreadsheet), any module-specific metrics compacted
-        # into a single "extra_metrics_json" column so nothing is lost while
-        # keeping the file simple to open/filter/pivot in Excel or pandas.
         run_summary_csv = RESULTS_DIR / f"summary_{TRAFFIC_PROFILE}_{RUN_ID}.csv"
         common_keys = ["stack", "target", "traffic_profile", "repeats", "concurrent_users", "cpu"]
         heavy_keys_to_exclude_from_extra = {

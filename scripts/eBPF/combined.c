@@ -7,10 +7,7 @@
 
 #define HTTP_PORT_DEFAULT 80
 #define MAX_SCAN 192
-// BUGFIX : était fixé à 20, mais la signature "malicious_payload_test"
-// (envoyée par main_xdp.py / dpi_v1.py / main_v1.py) fait 22 octets. Toute
-// valeur >= la plus longue signature réellement utilisée doit tenir ici.
-// 24 laisse une marge sans grossir excessivement SCAN_BUF_SIZE.
+
 #define SIG_LEN  24
 #define NUM_SIGS 3
 #define SCAN_BUF_SIZE (MAX_SCAN + SIG_LEN) // 216 octets, tient largement sur la pile BPF
@@ -25,9 +22,6 @@ struct rl_bucket_struct {
     __u64 last_refill_ns;
 };
 
-// ==========================================
-// DECLARATION DES MAPS (SYNTAXE LIBBPF)
-// ==========================================
 
 // --- Maps Firewall ---
 struct {
@@ -116,20 +110,6 @@ struct {
     __type(value, __u64);
 } dpi_stats SEC(".maps");
 
-// BUGFIX (stack combinée trop grande en mode combined) : le buffer de scan
-// DPI (SCAN_BUF_SIZE = 216 octets) était déclaré comme tableau local sur la
-// pile de run_dpi(). Comme run_dpi() est __always_inline, ces 216 octets
-// se retrouvaient dans la frame de xdp_combined_stack elle-même, laquelle
-// s'additionne à celles de match_one_signature() et scan_cb() (callback de
-// bpf_loop()) dans le calcul de "combined stack size" du vérifieur
-// (limite : 512 octets pour la chaîne d'appels). D'où l'erreur :
-//   "combined stack size of 3 calls is 640. Too large"
-// En sortant ce buffer vers une map PERCPU_ARRAY à une seule entrée,
-// bpf_xdp_load_bytes() écrit dans la mémoire de la map au lieu de la pile,
-// ce qui retire ~216 octets de la frame principale et fait repasser le
-// total sous la limite. PERCPU évite tout partage entre CPU (pas besoin de
-// lock, chaque CPU a sa propre copie), ce qui convient bien à un buffer de
-// scratch réinitialisé à chaque paquet.
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
     __uint(max_entries, 1);
@@ -318,20 +298,6 @@ struct match_ctx {
     int   found;
 };
 
-/*
- * Callback pour bpf_loop(). Opère sur un buffer local déjà borné une seule
- * fois par bpf_xdp_load_bytes(), donc le vérifieur traite chaque accès
- * comme une lecture de tableau ordinaire, plutôt que de l'arithmétique de
- * pointeur paquet.
- *
- * bpf_loop() vérifie ce callback UNE SEULE FOIS, indépendamment du site
- * d'appel : il ne connaît pas la valeur réelle de nr_loops passée à
- * bpf_loop() et traite donc `index` comme un u32 non borné. Sans le test
- * explicite ci-dessous sur une constante littérale, le vérifieur ne peut
- * pas prouver que `m->buf + index` reste dans les limites du buffer local
- * (pile) et rejette la lecture avec "invalid unbounded variable-offset
- * read from stack" (-EACCES).
- */
 static long scan_cb(__u32 index, void *ctx) {
     struct match_ctx *m = ctx;
 
@@ -340,9 +306,7 @@ static long scan_cb(__u32 index, void *ctx) {
 
     __u8 *cur = m->buf + index;
 
-    // BUGFIX : ne compare que les m->sig_len premiers octets (la signature
-    // réelle) ; au-delà, on compare cur[i] à lui-même (contribution nulle à
-    // `diff`) au lieu de comparer contre le padding \x00 de m->sig.
+
     __u64 diff = 0;
     #pragma clang loop unroll(full)
     for (int i = 0; i < SIG_LEN; i++) {
@@ -357,20 +321,11 @@ static long scan_cb(__u32 index, void *ctx) {
     return 0;
 }
 
-/*
- * __noinline (real BPF-to-BPF call) instead of __always_inline:
- * this function is called NUM_SIGS times from run_dpi(). If it were
- * inlined, the verifier would re-analyze the full nested loop below
- * once per call site, multiplying the number of branch states it has
- * to explore and risking the "jumps too complex" (-E2BIG) verifier
- * error. Compiling it once and calling it keeps the verifier's work
- * bounded to a single analysis of the loop.
- */
+
 static __noinline int match_one_signature(__u8 *buf, __u32 buf_len, __u32 sig_idx) {
     __u8 *sig = bpf_map_lookup_elem(&signatures, &sig_idx);
     __u32 *len_ptr = bpf_map_lookup_elem(&sig_lens, &sig_idx);
-    // BUGFIX : voir dpi.c -- l'ancienne condition `*len_ptr != SIG_LEN`
-    // empêchait toute détection, quelles que soient les données reçues.
+
     if (!sig || !len_ptr) return 0;
     __u32 len = *len_ptr;
     if (len == 0 || len > SIG_LEN) return 0;
@@ -404,25 +359,12 @@ static __always_inline int run_dpi(struct xdp_md *ctx, struct hdr_cursor *nh, vo
     __u8 *payload = (__u8 *)tcph + tcp_hdrlen;
     if ((void *)payload >= data_end) { dpi_bump(0, 1); return XDP_PASS; }
 
-    // Bornage unique contre le paquet, fait une fois, hors de toute boucle
-    // dynamique — c'est le pattern que le vérifieur accepte proprement.
+
     __u32 avail = (__u32)((long)data_end - (long)payload);
     if (avail > SCAN_BUF_SIZE) avail = SCAN_BUF_SIZE;
 
-    // Barrière de compilation : sans elle, clang recompile le test
-    // `avail == 0` plus bas en une comparaison directe des pointeurs
-    // (`data_end == payload`) au lieu d'utiliser le registre `avail` dont
-    // les bornes viennent d'être resserrées ci-dessus (<= SCAN_BUF_SIZE).
-    // Le vérifieur ne relie alors jamais "avail != 0" à la valeur
-    // réellement passée en argument de taille à bpf_xdp_load_bytes, et
-    // rejette l'appel avec "invalid zero-sized read".
     asm volatile("" : "+r"(avail));
 
-    // Copie la fenêtre de scan dans un buffer NON-pile (map PERCPU_ARRAY,
-    // voir dpi_scan_buf ci-dessus) via un seul appel d'assistance.
-    // bpf_xdp_load_bytes() fait son propre bornage côté noyau, donc le
-    // vérifieur ne voit qu'un seul appel, pas N lectures paquet déroulées.
-    // Nécessite kernel >= 5.10.
     __u32 buf_key = 0;
     __u8 *buf = bpf_map_lookup_elem(&dpi_scan_buf, &buf_key);
     if (!buf) { dpi_bump(0, 1); return XDP_PASS; }
