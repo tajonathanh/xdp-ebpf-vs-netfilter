@@ -53,7 +53,7 @@ sudo python3 main_xdp.py <SERVER_IP> <INTERFACE>
 - `SERVER_IP` : adresse IP du pair de test.
 - `INTERFACE` : interface réseau sur laquelle attacher le hook XDP.
 - `TRAFFIC_PROFILE` : `simple`, `saturated`, ou `malicious`. Ce profil est sélectionné interactivement par le script.
-- `SSH_USER` (optionnel, recommandé) : voir **Correctifs 2026-08-08 à 2026-08-09** plus bas — nécessaire pour que le module DPI mesure quelque chose de représentatif.
+- `SSH_USER` (optionnel, recommandé) : voir **Correctifs 2026-08-08 à 2026-08-14** plus bas — nécessaire pour que le module DPI mesure quelque chose de représentatif, et pour que `port_80_allowed`/`port_23_blocked` (module firewall) reflètent le pare-feu réel du DUT plutôt qu'une valeur ≈ 1.0 par construction.
 
 Après le test de connectivité, `main_xdp.py` demande de choisir la protection à évaluer :
 
@@ -82,7 +82,7 @@ Les deux stacks supportent ces variables :
 
 Spécifique à `xdp_ebpf` (voir correctif 2026-08-08) :
 
-- `SSH_USER` : (optionnel) déclenche le test DPI **depuis SERVER_IP, via SSH, vers le DUT** — nécessaire pour que la charge malveillante traverse le hook XDP en ingress. Sans cette variable, le script se replie sur l'ancien comportement (non représentatif, voir plus bas) et l'affiche en avertissement.
+- `SSH_USER` : (optionnel) déclenche, **depuis `SERVER_IP`, via SSH, vers le DUT** : le test DPI (charge malveillante, nécessaire pour qu'elle traverse le hook XDP en ingress) **et** la vérification `port_80_allowed`/`port_23_blocked` du module firewall (`_check_port_via_peer()`, voir correctif 2026-08-14). Sans cette variable, les deux replis sur l'ancien comportement local (non représentatif) s'affichent en avertissement.
 - `SSH_HOST` : (optionnel) hôte SSH cible, défaut = `SERVER_IP`.
 
 ## Résultats

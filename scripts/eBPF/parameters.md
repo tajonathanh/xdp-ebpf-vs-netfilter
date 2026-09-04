@@ -153,10 +153,42 @@ Cela permet de concaténer et d'analyser les résultats ensemble.
 > `scripts/user_space/parameters.md` : `rate_limiter_v1.py` avait déjà ce
 > traitement mais il n'avait jamais été répliqué sur `main_v1.py`
 > (mode combiné), `firewall_v1.py` et `dpi_v1.py` avant cette date.
->
-> **Point ouvert, non couvert par ce correctif** : `_check_port()` dans
-> `main_xdp.py` (module firewall) a le même défaut de direction que son
-> équivalent `firewall_v1.py` — voir la note correspondante dans
-> `scripts/user_space/parameters.md`. `allowed_port_80_ratio`/
-> `blocked_port_23_ratio` ne reflètent pas encore le comportement réel du
-> pare-feu du DUT sur aucune des deux stacks.
+
+### Correctifs ultérieurs (2026-08-09 à 2026-08-22)
+
+Résumé côté `main_xdp.py` uniquement — le détail complet et le rationale
+de chaque correctif sont dans `README.md` (mêmes dates) :
+
+- **2026-08-09** : `attach_mode` (`native`/`generic (SKB)`) est recalé sur
+  `bpftool net show` plutôt que sur le seul code de sortie de
+  `ip link set` — ce dernier peut rapporter un faux succès en mode natif
+  alors que le noyau/driver bascule silencieusement en générique
+  (observé en pratique sur les VM de test). `results/` est aussi recréé
+  défensivement avant chaque écriture, et `_append_master_row()` renvoie
+  un vrai statut de succès/échec.
+- **2026-08-14** : la comparaison DPI porte désormais sur la forme
+  réellement transmise sur le fil (`configure_dpi_maps()` stocke
+  `quote("union select")` = `union%20select`), ce qui corrige la
+  signature `union_select` qui ne déclenchait jamais aucune détection.
+  `_check_port()` (module firewall) est désormais fiabilisé par
+  `_check_port_via_peer()` : avec `SSH_USER`/`SSH_HOST` configurés, la
+  vérification `nc -z` est déclenchée **depuis `SSH_HOST`** vers l'IP
+  locale du DUT (avec un service d'écoute réel sur les ports 80 et 23),
+  au lieu de tester la joignabilité de `SERVER_IP` depuis le DUT
+  (`OUTPUT`, jamais filtré par les règles `INPUT` testées). Sans
+  `SSH_USER`, repli automatique sur l'ancien comportement (avec
+  avertissement) — `allowed_port_80_ratio`/`blocked_port_23_ratio` ne
+  sont alors toujours pas significatifs. `MASTER_FIELDNAMES` gagne aussi
+  `interface`/`repeats`/`repeats_completed`, déjà calculés en interne
+  mais jamais exposés comme colonnes du CSV maître avant cette date.
+- **2026-08-21** : `_run_iperf_client()` renvoie `None` (au lieu de
+  `mbps: 0.0`) sur un échec réel d'iperf3 (timeout, JSON invalide), pour
+  qu'un échec de mesure ne soit plus indiscernable d'un débit réellement
+  nul et soit bien exclu de la moyenne par `_aggregate_repeats()`.
+- **2026-08-22** : les sondes débit/pps des modules `firewall`/`dpi`
+  (`_run_iperf_client()`/`_run_pps_probe()` dans `execute_traffic_plan()`)
+  sont désormais mesurées à **chaque** répétition plutôt qu'une seule
+  fois à la dernière — les colonnes `throughput_mbps`/`pps` du CSV maître
+  viennent déjà de la moyenne des répétitions (`_aggregate_repeats()`),
+  donc un échec isolé d'une seule répétition n'efface plus toute la
+  métrique, il est simplement exclu de la moyenne.

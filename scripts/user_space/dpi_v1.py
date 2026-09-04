@@ -173,7 +173,7 @@ def _run_warmup(server_ip: str, port: int, duration: int = 2):
         pass
     if shutil.which("iperf3"):
         try:
-            subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-J"],
+            subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-R", "-J"],
                             capture_output=True, timeout=duration + 10)
         except (subprocess.TimeoutExpired, OSError):
             pass
@@ -187,7 +187,7 @@ def _run_iperf_tcp_probe(server_ip: str, port: int, duration: int = 3) -> dict:
     if not shutil.which("iperf3"):
         return {"mbps": None, "error": "iperf3_not_available"}
     try:
-        proc = subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-J"],
+        proc = subprocess.run(["iperf3", "-c", server_ip, "-p", str(port), "-t", str(duration), "-R", "-J"],
                                capture_output=True, text=True, timeout=duration + 15)
         data = json.loads(proc.stdout)
         end = data.get("end", {})
@@ -207,7 +207,7 @@ def _run_pps_probe(server_ip: str, port: int, duration: int = 3, packet_len: int
         return {"packets": None, "pps": None, "error": "iperf3_not_available"}
     try:
         proc = subprocess.run(
-            ["iperf3", "-c", server_ip, "-p", str(port), "-u", "-b", "0", "-l", str(packet_len), "-t", str(duration), "-J"],
+            ["iperf3", "-c", server_ip, "-p", str(port), "-u", "-b", "0", "-l", str(packet_len), "-t", str(duration), "-R", "-J"],
             capture_output=True, text=True, timeout=duration + 15,
         )
         data = json.loads(proc.stdout)

@@ -123,12 +123,63 @@ Les mêmes variables de paramètres existent dans `scripts/eBPF/main_xdp.py`. El
 > comparable** pour `throughput_mbps`/`pps`/`packet_loss_pct`/CPU en mode
 > `combined`, et pour `firewall`/`dpi` en mode individuel. Le mode
 > individuel `rate_limiter` seul n'est pas affecté (déjà correct).
+
+> **Correctif (2026-08-14, suite) — `_check_port()`** : `_check_port()`
+> dans `firewall_v1.py` testait `nc -z SERVER_IP port` **depuis le DUT**
+> — cette connexion sort par `OUTPUT`, jamais filtrée par les règles
+> `INPUT` que `setup()` installe, donc structurellement incapable de
+> détecter une régression du pare-feu. Remplacé par
+> `_check_port_via_peer()`, symétrique du mécanisme déjà en place pour la
+> DPI : avec `SSH_USER`/`SSH_HOST` configurés, `nc -z <IP_locale_du_DUT>
+> port` est déclenché **depuis `SSH_HOST`**, contre un service d'écoute
+> réel démarré sur le DUT pour les ports 80 **et** 23
+> (`_ensure_local_http_server()`). Sans `SSH_USER`, repli automatique sur
+> l'ancien comportement (avec avertissement) —
+> `allowed_port_80_ratio`/`blocked_port_23_ratio` restent alors ≈ 1.0 par
+> construction. Même correctif appliqué à `main_v1.py::run_combined_mode()`
+> et à `scripts/eBPF/main_xdp.py` (voir leur propre `parameters.md`).
+> Détail complet dans `README.md`.
+
+> **Correctifs ultérieurs (2026-08-14 à 2026-08-22)** — résumé, détail
+> complet dans `README.md` :
+> - **granularité des répétitions** : les 3 scripts individuels
+>   (`firewall_v1.py`, `dpi_v1.py`, `rate_limiter_v1.py`) gagnent leur
+>   propre `_aggregate_repeats()` (moyenne/médiane/écart-type + détail
+>   brut `runs` par répétition), auparavant absente — ils ne faisaient
+>   qu'une moyenne manuelle de quelques champs. `MASTER_FIELDNAMES` de
+>   `main_v1.py` est aussi aligné sur celui de `main_xdp.py` (ajout
+>   d'`attach_mode`).
+> - **`iptables_hits`/`detections_by_signature` à 0 sur backend
+>   `nf_tables`** : `iptables-save -c` entoure de guillemets la valeur
+>   `--string` sur ce backend ; `_fetch_iptables_rule_hits()` /
+>   `_fetch_iptables_hit_counts()` retirent désormais ces guillemets
+>   avant comparaison.
+> - **2026-08-21** : `_run_iperf_mbps()` (`main_v1.py`) renvoie `None`
+>   (au lieu de `mbps: 0.0`) sur un échec réel d'iperf3, pour ne plus être
+>   indiscernable d'un débit réellement nul et être exclu de la moyenne
+>   par `_aggregate_repeats()`.
+> - **2026-08-22** : les sondes débit/pps de `firewall_v1.py`/`dpi_v1.py`
+>   sont désormais mesurées à **chaque** répétition plutôt qu'une seule
+>   fois à la dernière répétition.
+
+> **Correctif (2026-09-02) — relecture de cohérence code/documentation** :
+> deux correctifs déjà annoncés ci-dessus et dans `README.md` n'avaient en
+> réalité pas été appliqués au code, malgré leur changelog :
+> - `_run_iperf_mbps()` dans `main_v1.py` renvoyait encore `mbps: 0.0` sur
+>   échec (au lieu de `None`, comme documenté par le correctif du
+>   2026-08-21 et comme le fait déjà `main_xdp.py::_run_iperf_client()`) —
+>   corrigé.
+> - `_run_warmup()`, `_run_iperf_tcp_probe()` et `_run_pps_probe()` dans
+>   `firewall_v1.py` **et** `dpi_v1.py` n'avaient jamais reçu `-R`
+>   (contrairement à ce qu'affirmait le correctif du 2026-08-14 ci-dessus)
+>   — leurs sondes mesuraient donc encore de l'**egress**, invisible par
+>   un hook XDP côté `xdp_ebpf` et incohérent avec le reste de la stack
+>   `netfilter_tc` (`rate_limiter_v1.py`, `main_v1.py`, déjà corrects).
+>   Corrigé : les trois fonctions passent désormais `-R` aux commandes
+>   `iperf3` concernées, dans les deux fichiers.
 >
-> **Point ouvert, non couvert par ce correctif** : `_check_port()` dans
-> `firewall_v1.py` (`allowed_port_80_ratio`/`blocked_port_23_ratio`) teste
-> `nc -z SERVER_IP port` **depuis le DUT** — cette connexion sort par
-> `OUTPUT`, jamais filtrée par les règles `INPUT` que `setup()` installe.
-> Comme `SERVER_IP` héberge en permanence un serveur HTTP (port 80) et
-> rien sur le port 23 (voir `test_ssh.md` §1), ces deux ratios valent
-> structurellement ≈ 1.0 quel que soit l'état réel du pare-feu du DUT — ce
-> n'est pas encore corrigé.
+> **⚠️** Tout CSV/JSON `firewall`/`dpi` (mode individuel) généré avant
+> cette date pour `throughput_mbps`/`pps`/`packet_loss_pct` mesurait donc
+> en réalité de l'egress, malgré le changelog du 2026-08-14 — à
+> recollecter avant comparaison avec `xdp_ebpf`, au même titre que les
+> campagnes antérieures au 2026-08-14 lui-même.

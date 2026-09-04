@@ -539,7 +539,7 @@ def _run_iperf_mbps(duration: int = 4, reverse: bool = True) -> dict:
         lost_packets = end.get("sum_received", {}).get("lost_packets")
         return {"mbps": bits / 1_000_000, "retransmits": retransmits, "lost_packets": lost_packets}
     except (subprocess.TimeoutExpired, OSError, ValueError, json.JSONDecodeError):
-        return {"mbps": 0.0, "retransmits": None, "lost_packets": None}
+        return {"mbps": None, "retransmits": None, "lost_packets": None}
 
 
 def _aggregate_repeats(runs: list) -> dict:
