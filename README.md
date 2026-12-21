@@ -1,213 +1,91 @@
-# Comparaison netfilter/tc vs XDP/eBPF
+# Filtrage réseau sous Linux : netfilter/tc contre XDP/eBPF
 
-Ce projet compare deux architectures de filtrage réseau sous Linux :
+Ce projet compare deux façons de protéger une machine Linux contre du trafic indésirable, en implémentant les mêmes protections sur les deux et en les mesurant avec le même plan de trafic.
 
-- `netfilter_tc` : firewall + DPI + rate limiter configurés par `iptables` et `tc`.
-- `xdp_ebpf` : mêmes fonctions implémentées en XDP/eBPF dans un hook précoce.
+- `netfilter_tc` filtre tard, après la pile IP, avec des règles `iptables` et des qdiscs `tc`.
+- `xdp_ebpf` filtre tôt, dans un hook XDP, avant même l'allocation du `sk_buff`. Les programmes sont écrits en C et chargés dans le noyau.
 
-L'objectif est de mesurer la même logique de protection sur les deux piles, avec des résultats exportés dans un format commun pour comparer :
+Les deux piles tournent dans le noyau. Ce qui les sépare, c'est l'endroit du chemin réseau où la décision est prise.
 
-- performance
-- coût CPU
-- comportement fonctionnel
-- capacité de détection et de limitation
+Chaque pile implémente trois protections, testables seules ou ensemble dans un mode combiné qui les applique au même flux :
 
-## Structure du projet
+- un pare-feu (ports autorisés et bloqués) ;
+- une inspection de paquets (DPI) qui cherche des signatures dans les requêtes HTTP ;
+- un limiteur de débit.
 
-- `scripts/user_space/` : stack `netfilter_tc`
-  - `firewall_v1.py`
-  - `dpi_v1.py`
-  - `rate_limiter_v1.py`
-  - `main_v1.py`
-- `scripts/eBPF/` : stack `xdp_ebpf`
-  - `firewall.c`, `dpi.c`, `rate_limiter.c`, `combined.c`
-  - `main_xdp.py`
-  - `Makefile`
+Les deux piles exportent leurs résultats (JSON détaillé, CSV par run, CSV maître cumulatif) avec le même schéma de colonnes, pour qu'on puisse les comparer directement : débit, paquets par seconde, pertes, latence, part du CPU en softirq, changements de contexte, RAM, taux de réussite HTTP, détections DPI et paquets bloqués ou limités. La liste complète est dans [`docs/metriques.md`](docs/metriques.md).
 
-- `scripts/user_space/results/` : résultats JSON/CSV pour le stack `netfilter_tc`
-- `scripts/eBPF/results/` : résultats JSON/CSV pour le stack `xdp_ebpf`
+## Ce que le projet a mis en évidence
 
-## Démarrage rapide
+- Un hook XDP ne voit que le trafic entrant. Pour mesurer quelque chose, le trafic de test doit donc arriver sur la machine testée : iperf3 tourne en mode inversé (`-R`), et les requêtes HTTP de la DPI partent de la machine d'en face, via SSH. Côté netfilter, le limiteur de débit agit lui aussi sur l'entrée, via `ifb0` et une redirection `mirred`, pour que les deux piles mesurent le même sens.
+- Sur une VM, `ip link set ... xdp` peut annoncer le mode natif alors que le pilote réseau virtuel bascule en mode générique (SKB) sans prévenir. Le script relit le mode réel avec `bpftool net show`.
+- La DPI en XDP est plus limitée que celle d'`iptables`, à cause des contraintes du vérificateur eBPF. Elle utilise `bpf_loop()`, ce qui demande un noyau 5.17 ou plus récent.
+- Une signature contenant un espace n'était jamais détectée, ni par XDP ni par `iptables`, parce que l'URL l'encodait en `%20`. Les deux piles comparent maintenant la forme réellement envoyée sur le réseau.
 
-Pour une procédure détaillée pas à pas (quelle commande sur quelle VM, configuration SSH, dépannage), voir **`test_ssh.md`**. Résumé ci-dessous.
+## Structure
 
-### 1. Stack netfilter/tc
+```
+scripts/
+  user_space/   pile netfilter_tc
+    firewall_v1.py, dpi_v1.py, rate_limiter_v1.py   un module chacun
+    main_v1.py                                      lanceur, avec le mode combiné
+    parameters.md                                   paramètres et choix de valeurs
+  eBPF/         pile xdp_ebpf
+    firewall.c, dpi.c, rate_limiter.c, combined.c   programmes XDP
+    common.h, Makefile
+    main_xdp.py                                     chargement, plan de trafic, lecture des compteurs
+    parameters.md
+docs/
+  metriques.md, materiel-reel.md
+```
+
+## Environnement de test
+
+Il faut deux machines (des VM ont suffi pour ce projet) :
+
+- la machine testée (DUT), qui exécute les scripts et porte les protections ;
+- la machine `SERVER_IP` en face, qui fait tourner `iperf3 -s` et un serveur HTTP.
+
+Pour que la DPI et la vérification du pare-feu soient représentatives, le trafic doit venir de `SERVER_IP` vers le DUT. Il faut donc un accès SSH sans mot de passe du DUT vers `SERVER_IP`, avec une clé lisible par l'utilisateur qui lance les scripts (en général `root`, via `sudo`), et `curl` installé sur `SERVER_IP`. Sans `SSH_USER`, les scripts reviennent à un test local et l'affichent en avertissement.
+
+Prérequis sur le DUT : Python 3, `iptables`, `tc`, `curl`, `iperf3`, `nc`, `hping3`, et pour XDP `clang`, `bpftool`, `iproute2` et un noyau 5.17 ou plus récent.
+
+## Lancer une mesure
+
+Pile netfilter/tc :
 
 ```bash
 cd scripts/user_space
-python3 main_v1.py <SERVER_IP> <INTERFACE>
+python3 main_v1.py <SERVER_IP> <INTERFACE> [individual|combined]
 ```
 
-- `SERVER_IP` : adresse IP du serveur de test.
-- `INTERFACE` : interface réseau utilisée par les modules.
-- `TRAFFIC_PROFILE` : `simple`, `saturated`, ou `malicious`. Si la variable d'environnement `TRAFFIC_PROFILE` n'est pas définie, le script vous demandera de choisir un profil.
+`main_v1.py` appelle `sudo` lui-même pour `iptables` et `tc`, et vérifie au démarrage que `sudo` fonctionne sans mot de passe.
 
-### 2. Stack XDP/eBPF
+Pile XDP/eBPF :
 
 ```bash
 cd scripts/eBPF
 make
-sudo python3 main_xdp.py <SERVER_IP> <INTERFACE>
+sudo SSH_USER=<utilisateur> python3 main_xdp.py <SERVER_IP> <INTERFACE>
 ```
 
-- `SERVER_IP` : adresse IP du pair de test.
-- `INTERFACE` : interface réseau sur laquelle attacher le hook XDP.
-- `TRAFFIC_PROFILE` : `simple`, `saturated`, ou `malicious`. Ce profil est sélectionné interactivement par le script.
-- `SSH_USER` (optionnel, recommandé) : voir **Correctifs 2026-08-08 à 2026-08-14** plus bas — nécessaire pour que le module DPI mesure quelque chose de représentatif, et pour que `port_80_allowed`/`port_23_blocked` (module firewall) reflètent le pare-feu réel du DUT plutôt qu'une valeur ≈ 1.0 par construction.
+Chaque script demande un profil de trafic (`simple`, `saturated` ou `malicious`) si `TRAFFIC_PROFILE` n'est pas défini. `main_v1.py` demande le mode (modules un par un, ou combiné) s'il n'est pas passé en argument. `main_xdp.py` demande quoi évaluer : le pare-feu, la DPI ou le limiteur seuls, les trois à la suite, ou le programme combiné. Pour chaque module, il vérifie le support XDP, charge l'objet `.o`, configure les maps, joue le plan de trafic `REPEATS` fois, lit les compteurs du noyau puis détache le hook, y compris après un `Ctrl+C`.
 
-Après le test de connectivité, `main_xdp.py` demande de choisir la protection à évaluer :
+Variables d'environnement communes aux deux piles :
 
-1. Firewall isolé (`firewall.o`)
-2. DPI isolé (`dpi.o`)
-3. Rate limiter isolé (`rate_limiter.o`)
-4. Mode séquentiel (1, puis 2, puis 3 à la suite, avec un résumé agrégé)
-5. Mode combiné global (pile complète `combined.o`)
+| Variable | Rôle | Défaut |
+|---|---|---|
+| `SERVER_IP` | machine en face | `10.0.0.2` |
+| `INTERFACE` | interface pour `tc` et le hook XDP | `enp0s8` |
+| `TRAFFIC_PROFILE` | `simple`, `saturated` ou `malicious` | demandé au lancement |
+| `REPEATS` | répétitions de chaque mesure | `3` |
+| `CONCURRENT_USERS` | clients simultanés | `1` |
+| `HTTP_PORT`, `IPERF_PORT` | ports cibles | `80`, `5201` |
+| `HTTPS_PORT` | port TLS pour le test HTTPS de la DPI netfilter | `8443` |
+| `SSH_USER`, `SSH_HOST` | lance la DPI et le test des ports depuis la machine d'en face | aucun, `SSH_HOST` = `SERVER_IP` |
 
-Tous les correctifs listés dans ce document s'appliquent identiquement aux 5 modes ci-dessus, y compris le mode combiné : `execute_traffic_plan()` exécute le même code pour chaque sous-module (firewall/dpi/rate_limiter) que le mode combiné soit actif ou non — aucune modification séparée n'est nécessaire pour lui.
+Les paramètres propres à chaque pile sont dans [`scripts/user_space/parameters.md`](scripts/user_space/parameters.md) et [`scripts/eBPF/parameters.md`](scripts/eBPF/parameters.md). Pour passer des VM à du matériel réel, voir [`docs/materiel-reel.md`](docs/materiel-reel.md).
 
-Pour chaque module choisi, `main_xdp.py` vérifie le support XDP/noyau, charge l'objet `.o`, configure les maps, exécute le plan de trafic (`REPEATS` répétitions), lit les compteurs noyau, puis détache proprement le hook.
+## Licence
 
-## Variables d'environnement communes
-
-Les deux stacks supportent ces variables :
-
-- `SERVER_IP` : adresse IP du serveur de test.
-- `HTTP_PORT` : port HTTP cible (défaut `80`).
-- `IPERF_PORT` : port iperf3 cible (défaut `5201`).
-- `TRAFFIC_PROFILE` : `simple`, `saturated`, `malicious`.
-- `REPEATS` : nombre de répétitions de chaque mesure (défaut `3`).
-- `CONCURRENT_USERS` : nombre de clients simultanés (défaut `1`).
-- `INTERFACE` : interface pour `tc` et le hook XDP (défaut `enp0s8`).
-- `HTTPS_PORT` : port TLS optionnel pour le test HTTPS dans `dpi_v1.py`.
-
-Spécifique à `xdp_ebpf` (voir correctif 2026-08-08) :
-
-- `SSH_USER` : (optionnel) déclenche, **depuis `SERVER_IP`, via SSH, vers le DUT** : le test DPI (charge malveillante, nécessaire pour qu'elle traverse le hook XDP en ingress) **et** la vérification `port_80_allowed`/`port_23_blocked` du module firewall (`_check_port_via_peer()`, voir correctif 2026-08-14). Sans cette variable, les deux replis sur l'ancien comportement local (non représentatif) s'affichent en avertissement.
-- `SSH_HOST` : (optionnel) hôte SSH cible, défaut = `SERVER_IP`.
-
-## Résultats
-
-Chaque script produit :
-
-- un fichier JSON détaillé pour le run
-- un fichier CSV historique
-- un master CSV cumulatif
-
-Les fichiers CSV utilisent un schéma commun entre les deux stacks pour permettre une comparaison directe sans renommage de colonnes.
-
-## Métriques mesurées
-
-Le projet collecte des métriques fonctionnelles et de performance pour comparer les deux stacks.
-
-### Mesures communes à `netfilter_tc` et `xdp_ebpf`
-
-- `stack` : `netfilter_tc` ou `xdp_ebpf`
-- `traffic_profile` : profil de trafic testé (`simple`, `saturated`, `malicious`)
-- `concurrent_users` : nombre d'utilisateurs simulés simultanément
-- `cpu_softirq_pct` : part du temps CPU passé en softirq
-- `cpu_context_switches` : nombre total de changements de contexte
-- `ram_used_after_mb` / `ram_used_delta_mb` : RAM utilisée en fin de cycle et delta avant/après (voir correctif 2026-08-06)
-- `throughput_mbps` : débit observé par iperf3 (quand applicable)
-- `pps` : paquets/seconde mesurés par la sonde UDP (voir correctif 2026-08-06)
-- `packet_loss_pct` : perte de paquets sur la sonde UDP (voir correctif 2026-08-06)
-- `test_duration_s` : durée totale du cycle de mesure, chronométrée de bout en bout
-- `extra_metrics_json` : métriques spécifiques conservées côté résultat pour chaque module
-
-Depuis le correctif 2026-08-06, `firewall`/`dpi` (les deux stacks) exécutent aussi une sonde débit iperf TCP + UDP une fois par lancement, en plus de leur propre logique métier — auparavant seul `rate_limiter` mesurait un débit, ce qui rendait `throughput_mbps`/`pps`/`packet_loss_pct` incomparables entre modules.
-
-### Mesures spécifiques à `netfilter_tc`
-
-Ces métriques viennent de sondes côté client et d'iptables/`tc`.
-
-- `ping_latency_ms` / `ping_loss_pct` : latence et perte ICMP
-- `http_success_rate` : taux de requêtes HTTP qui ont réussi
-- `port_80_allowed` / `port_23_blocked` : validation des règles de firewall
-- `before_limit_mbps` / `after_limit_mbps` : débit mesuré avant et après application du rate limiter
-- `pps_flood_pps` / `pps_probe_pps` : capacité en paquets par seconde sur petit paquet
-- `iptables_hits` : compteurs des règles iptables liées à la DPI
-- `kernel_log_count` : nombre d'occurrences de logs DPI dans `dmesg`
-- `https_bypass_demo` : démonstration de contournement HTTPS (test facultatif)
-
-### Mesures spécifiques à `xdp_ebpf`
-
-Ces métriques sont liées à l'attache XDP et aux compteurs BPF noyau.
-
-- `attach_mode` : `native` ou `generic (SKB)` selon le support de la carte — **fiabilisé par le correctif 2026-08-09** (voir plus bas), à surveiller particulièrement sur des VM (drivers réseau virtuels sans support XDP natif).
-- compteurs BPF noyau (`stats`, `dpi_stats`, `rl_stats`, `detections`) : paquets passés, paquets bloqués, détections DPI, paquets limités, octets passés
-- `http_via_ssh_peer` (module DPI, voir correctif 2026-08-08) : `true` si le test a bien été déclenché depuis `SSH_HOST` (chemin représentatif), `false` s'il s'est replié sur l'ancien comportement local (non représentatif)
-- `diagnostics` (voir correctif 2026-08-08) : `bpftool_net_show`, `ethtool_gro`, `traffic_direction`, `kernel_stats_timeline` — bloc de diagnostic ajouté au JSON de sortie, distinct des métriques de benchmark, utile pour déboguer un run qui semble incohérent (compteurs noyau figés, débit inchangé malgré une limite, etc.)
-- `kernel_metrics` ou `extra_metrics_json` : lecture des compteurs en mémoire depuis le programme eBPF
-
-## Ce que compare le projet
-
-- **filtrage tardif** : `netfilter_tc` applique ses règles après la pile IP, avec `iptables` et `tc`.
-- **filtrage précoce** : `xdp_ebpf` prend ses décisions avant l'allocation du `sk_buff`, dans un hook XDP.
-- **mêmes fonctions** : firewall, rate limiter, DPI, et mode combiné.
-- **même plan de trafic** : les tests utilisent les mêmes profils de charge et les mêmes scénarios de trafic pour garantir une comparaison directe.
-
-## Notes importantes
-
-- La DPI XDP est implémentée, mais elle est plus contraignante que la DPI `iptables` en raison des limites du vérificateur eBPF.
-- Le mode combiné applique firewall, rate limiter et DPI sur le même flux.
-- Les routines de nettoyage sont garanties sur les deux stacks, même en cas d'interruption (`Ctrl+C`, `SIGTERM`).
-- Les résultats incluent le champ `stack` (`netfilter_tc` ou `xdp_ebpf`) pour permettre la comparaison directe.
-- **XDP natif n'est pas garanti** : sur des VM avec un driver réseau virtuel (virtio-net, e1000...), le hook peut basculer silencieusement en mode générique (SKB) — voir correctif 2026-08-09. Ce n'est pas un défaut du projet, mais une limite matérielle/driver à documenter comme telle dans l'analyse de résultats CPU/latence.
-
-## Passage de deux VM à des tests réels
-
-Tester d'abord sur deux VM est une bonne démarche : cela permet de valider la logique en environnement contrôlé — c'est l'étape en cours sur ce projet (voir `test_ssh.md` pour la procédure suivie).
-
-Pour passer au matériel réel, vérifier :
-
-- le support XDP natif de la carte réseau (voir correctif 2026-08-09 — sur VM, attendez-vous au mode générique par défaut)
-- la version du noyau (`uname -r`, `bpf_loop()` nécessite >= 5.17)
-- la présence de `clang`, `bpftool`, `iproute2`
-- l'usage d'une même paire de machines (machine de test + machine cible)
-- l'utilisation des mêmes paramètres (`TRAFFIC_PROFILE`, `REPEATS`, `CONCURRENT_USERS`, `SERVER_IP`)
-- un accès SSH sans mot de passe du DUT vers `SERVER_IP` (voir `test_ssh.md`), nécessaire pour un test DPI représentatif
-
-### Vérifier la compatibilité du noyau et des outils
-
-Sur chaque machine, exécuter :
-
-```bash
-uname -r
-python3 --version
-which clang
-which bpftool
-which ip
-which tc
-which iperf3
-which curl
-which hping3
-```
-
-Pour vérifier le support XDP et la compatibilité BPF :
-
-```bash
-sudo bpftool prog show | head -n 20
-sudo ip link show dev <INTERFACE>
-sudo bpftool net show dev <INTERFACE>   # confirme le mode réel (native/generic) — voir correctif 2026-08-09
-```
-
-Et pour vérifier la version du noyau minimale pour `bpf_loop()` :
-
-```bash
-uname -r | awk -F. '{print $1"."$2}'
-```
-
-La sortie doit être `5.17` ou supérieure pour que `dpi.c` et `combined.c` puissent fonctionner.
-
-## Prérequis
-
-- Python 3
-- `iptables`, `tc`, `curl`, `iperf3`, `nc`, `hping3`
-- pour XDP : `clang`, `bpftool`, `iproute2`, et un noyau compatible
-- pour un test DPI XDP représentatif : `curl` installé **sur `SERVER_IP`** et un accès SSH sans mot de passe **du DUT vers `SERVER_IP`** (la clé doit être accessible par l'utilisateur qui exécute `main_xdp.py`, généralement `root` via `sudo` — voir `test_ssh.md` §3 et Dépannage)
-
-## Fichiers de documentation
-
-- `etat_du_projet.md` : état d'avancement, corrections, limites et prochaines étapes.
-- `test_ssh.md` : procédure pas à pas (quelle commande sur quelle VM) pour préparer l'environnement, configurer SSH, lancer une campagne et déboguer les problèmes courants.
-- `scripts/user_space/parameters.md` : paramètres et justification pour la stack `netfilter_tc`
-- `scripts/eBPF/parameters.md` : paramètres et justification pour la stack `xdp_ebpf`
+[GPL-2.0](LICENSE). Les programmes XDP déclarent déjà la licence GPL au noyau (`SEC("license")`), ce qui leur donne accès aux helpers BPF réservés au GPL.
