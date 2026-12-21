@@ -9,3 +9,12 @@ etat_du_projet.md
 *.zip
 test_ssh.md
 *.pdf
+
+# Secrets and local files, never to be committed
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+notes/
+.claude/
