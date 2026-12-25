@@ -17,4 +17,5 @@ test_ssh.md
 *.pem
 *.key
 notes/
+docs/journal-des-corrections.md
 .claude/
